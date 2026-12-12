@@ -4,16 +4,17 @@ Startup order:
 
 1. settings, directories, logging, session token
 2. engine + migrations
-3. LLM manager + concurrency override from provider config
-4. tool registry (Phase 3 base + Phase 4 filesystem/document)
-5. Phase 4 singletons (extractor registry, provider registry,
-   search service, document service, index service)
-6. event bus + agent orchestrator (services threaded)
-7. background task runner (agent)
-8. index worker (periodic reconciliation) + filesystem watcher
+3. LLM manager + concurrency override
+4. tool registry (Phase 3 + 4 + 5)
+5. Phase 4 singletons (extractor registry, provider registry, search,
+   document, index service)
+6. Phase 5 browser manager (probes availability lazily)
+7. event bus + agent orchestrator (all services threaded, including
+   browser_manager)
+8. background task runner (agent)
+9. index worker + filesystem watcher
 
-Shutdown stops in reverse order. Every step is individually guarded so
-one failure cannot block the rest.
+Shutdown stops in reverse order. Each step is individually guarded.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from fastapi.responses import JSONResponse
 from .agent.events import EventBus
 from .agent.orchestrator import AgentOrchestrator
 from .api.v1.router import api_router
+from .browser.manager import BrowserSessionManager
 from .config import Settings, get_settings
 from .database.init import run_migrations
 from .database.repositories import ModelRepository
@@ -124,15 +126,19 @@ def _register_lifespan(app: FastAPI) -> None:
             session_factory=session_factory, settings=settings
         )
         search_service = SearchService(
-            session_factory=session_factory, settings=settings,
-            registry=provider_registry, manager=manager,
+            session_factory=session_factory,
+            settings=settings,
+            registry=provider_registry,
+            manager=manager,
         )
         document_service = DocumentService(
-            settings=settings, extractor_registry=extractor_registry,
+            settings=settings,
+            extractor_registry=extractor_registry,
             session_factory=session_factory,
         )
         index_service = IndexService(
-            session_factory=session_factory, settings=settings,
+            session_factory=session_factory,
+            settings=settings,
             extractor_registry=extractor_registry,
         )
         _app.state.provider_registry = provider_registry
@@ -140,15 +146,30 @@ def _register_lifespan(app: FastAPI) -> None:
         _app.state.document_service = document_service
         _app.state.index_service = index_service
 
+        # Phase 5: browser manager. start() reconciles orphan rows only;
+        # the browser is launched lazily via the API / launch tool.
+        browser_manager = BrowserSessionManager(
+            session_factory=session_factory, settings=settings
+        )
+        _app.state.browser_manager = browser_manager
+        try:
+            await browser_manager.start()
+        except Exception:
+            logger.exception("browser.start_failed")
+
         event_bus = EventBus()
         _app.state.event_bus = event_bus
 
         orchestrator = AgentOrchestrator(
-            session_factory=session_factory, settings=settings,
-            registry=tool_registry, manager=manager, event_bus=event_bus,
+            session_factory=session_factory,
+            settings=settings,
+            registry=tool_registry,
+            manager=manager,
+            event_bus=event_bus,
             extractor_registry=extractor_registry,
             search_service=search_service,
             document_service=document_service,
+            browser_manager=browser_manager,
         )
         _app.state.agent_orchestrator = orchestrator
 
@@ -163,9 +184,9 @@ def _register_lifespan(app: FastAPI) -> None:
         except Exception:
             logger.exception("task_runner.start_failed")
 
-        # Phase 4 background workers.
         index_worker = IndexWorker(
-            session_factory=session_factory, settings=settings,
+            session_factory=session_factory,
+            settings=settings,
             index_service=index_service,
         )
         _app.state.index_worker = index_worker
@@ -175,7 +196,8 @@ def _register_lifespan(app: FastAPI) -> None:
             logger.exception("index_worker.start_failed")
 
         watcher = FilesystemWatcher(
-            session_factory=session_factory, settings=settings,
+            session_factory=session_factory,
+            settings=settings,
             index_service=index_service,
         )
         _app.state.watcher = watcher
@@ -209,6 +231,15 @@ def _register_lifespan(app: FastAPI) -> None:
                     await runner.stop()
                 except Exception:
                     logger.exception("task_runner.stop_failed")
+
+            browser_ref: BrowserSessionManager | None = getattr(
+                _app.state, "browser_manager", None
+            )
+            if browser_ref is not None:
+                try:
+                    await browser_ref.stop()
+                except Exception:
+                    logger.exception("browser.stop_failed")
 
             manager_ref: LLMManager | None = getattr(_app.state, "llm_manager", None)
             if manager_ref is not None:

@@ -12,7 +12,9 @@ Design rules baked into every prompt:
   contains a single ``ask_user`` step and lists what is missing.
 
 Prompts are built from the live tool registry, so the catalog always
-matches the code that is actually running.
+matches the code that is actually running. The browser-use block is
+*additional guidance* — it is inert when no browser tools are in the
+catalog (feature flag off, or Playwright unavailable).
 """
 
 from __future__ import annotations
@@ -22,8 +24,8 @@ from typing import Iterable
 
 from pydantic import BaseModel
 
-from ..tools.registry import ToolRegistry
 from ..tools.base import Tool
+from ..tools.registry import ToolRegistry
 
 
 _PLAN_FORMAT_BLOCK = """\
@@ -88,6 +90,78 @@ Safety:
 """
 
 
+_BROWSER_BLOCK = """\
+Browser automation (only available if browser tools appear in the catalog):
+
+The browser subsystem uses a **persistent, application-owned profile** —
+not the user's everyday Chrome profile. Never assume the user is already
+logged in to a site. If a page requires login, plan a single step that
+asks the user to log in, then stop.
+
+Two ways to open a URL exist and they are NOT interchangeable:
+
+- ``browser.open_url`` opens the URL in the user's **system** browser.
+  Use it when the user only wants to *see* the page. The agent cannot
+  interact with that browser afterwards.
+
+- ``browser.launch`` starts the **automation** browser session;
+  ``browser.navigate`` loads a URL inside it. Use these when the agent
+  will actually click, type, or read the page. Exactly one session can
+  be running at a time; ``browser.close_session`` closes it.
+
+Browser interaction cycle (mandatory):
+
+1. ``browser.launch`` (once per task if the agent needs a session).
+2. ``browser.observe`` returns a ``PageObservation`` with an
+   ``observation_id`` and a list of interactive elements. Each element
+   has an ``index``, a ``role``, and a ``name``.
+3. Actions (``browser.click``, ``browser.fill``, ``browser.type_text``,
+   ``browser.select_option``, ``browser.press_key``) address an element
+   by ``(observation_id, element_index)``. They **invalidate** that
+   observation and return a fresh ``PageObservation`` — use the new
+   ``observation_id`` for the next action.
+4. Actions that navigate (``browser.navigate``, ``browser.go_back``,
+   ``browser.go_forward``, ``browser.refresh``) return a fresh
+   observation too.
+5. ``browser.find_elements`` is a filtered observe: it re-observes the
+   page and returns only elements matching ``role`` / ``name_contains``
+   / ``tag``. Prefer ``browser.observe`` first; use ``find_elements``
+   when the page has hundreds of elements and the model needs a subset.
+
+Guidance:
+
+- **Re-observe after every interaction.** Do not attempt to act on an
+  element from an observation you already acted on; it is stale and the
+  action will fail.
+- **Prefer ``browser.fill`` for plain inputs**, and ``browser.type_text``
+  only if ``fill`` does not update the page state (some React / Vue
+  inputs need keyboard events).
+- **Prefer ``browser.extract_links`` / ``browser.extract_tables`` /
+  ``browser.read_text``** when the objective is to *read* the page, not
+  interact with it. These are cheap and return only the requested data.
+- **Prefer ``browser.screenshot``** only when visual inspection is
+  needed; the observed elements and text are usually enough.
+- **Do not attempt to solve CAPTCHAs or MFA.** If the page shows one,
+  ask the user to solve it in the visible browser, then continue by
+  re-observing.
+- **Do not open ``file:``, ``javascript:``, or ``data:`` URLs.** Only
+  ``http`` and ``https`` are permitted. If the objective seems to
+  require a non-http URL, ask the user.
+- **Downloads** land in the app's downloads directory. Use
+  ``browser.list_downloads`` to see them; use
+  ``browser.open_download`` (which requires approval on first use) to
+  open one.
+- **Closing the session**: if the agent launched a session and the
+  objective is complete, prefer leaving it open so the user can
+  inspect the result. Only call ``browser.close_session`` if the user
+  explicitly asks.
+- **Failure handling**: if a browser action fails with
+  ``stale_observation``, the plan is wrong (an earlier action already
+  changed the page). Return a replan that re-observes before retrying.
+  Do not fabricate success.
+"""
+
+
 def _format_input_schema(schema: dict) -> str:
     """Render a Pydantic JSON schema as a compact ``{field: type}`` string."""
     props = (schema or {}).get("properties") or {}
@@ -121,18 +195,29 @@ def _render_tool_catalog(tools: Iterable[type[Tool]]) -> str:
     return "\n".join(lines)
 
 
+def _has_browser_tools(registry: ToolRegistry) -> bool:
+    try:
+        return any(tool.category == "browser" for tool in registry.list_all())
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
 def build_planner_system_prompt(registry: ToolRegistry) -> str:
     catalog = _render_tool_catalog(registry.list_all())
-    return (
+    parts: list[str] = [
         "You are the planner for PersonalOS AI, a local-first assistant.\n"
         "You translate a single user objective into a bounded, structured\n"
-        "execution plan that the executor will run step by step.\n"
-        "\n"
-        f"{_PLAN_FORMAT_BLOCK}\n"
-        f"{_SAFETY_BLOCK}\n"
+        "execution plan that the executor will run step by step.\n",
+        _PLAN_FORMAT_BLOCK,
+        _SAFETY_BLOCK,
+    ]
+    if _has_browser_tools(registry):
+        parts.append(_BROWSER_BLOCK)
+    parts.append(
         "Available tools (this is the complete catalog; no others exist):\n"
         f"{catalog}\n"
     )
+    return "\n".join(parts)
 
 
 def _message_to_line(role: str, content: str, max_len: int = 4000) -> str:
@@ -151,8 +236,10 @@ def build_user_prompt(
 ) -> str:
     parts: list[str] = []
     if conversation:
-        parts.append("Recent conversation (for context only — the objective\n"
-                     "below is what you must plan for):")
+        parts.append(
+            "Recent conversation (for context only — the objective\n"
+            "below is what you must plan for):"
+        )
         for role, content in conversation[-8:]:
             parts.append(_message_to_line(role, content))
         parts.append("")

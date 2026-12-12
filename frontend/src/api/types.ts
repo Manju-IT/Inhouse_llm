@@ -1,4 +1,4 @@
-// --- Phase 1/2/3 types (unchanged) -------------------------------------
+// --- Phase 1 types -----------------------------------------------------
 
 export interface HealthResponse {
   status: string;
@@ -129,6 +129,8 @@ export interface MessageList {
   total: number;
 }
 
+// --- Phase 2 types -----------------------------------------------------
+
 export interface ModelCapabilities {
   text_generation: boolean | null;
   streaming: boolean | null;
@@ -246,6 +248,8 @@ export interface StreamEvent {
   error_message: string | null;
   model: string | null;
 }
+
+// --- Phase 3 types -----------------------------------------------------
 
 export type TaskStatus =
   | "created" | "queued" | "running" | "waiting_for_approval"
@@ -691,7 +695,139 @@ export interface IndexCancelResponse {
   run_id: number | null;
 }
 
-export interface CancelResponse {
-  cancelled: boolean;
-  request_id: string;
+// --- Phase 5: browser --------------------------------------------------
+
+export type TabState =
+  | "loading" | "ready" | "navigating" | "error" | "auth_required" | "closed";
+
+export type ElementRole =
+  | "link" | "button" | "input" | "textbox" | "combobox" | "checkbox"
+  | "radio" | "tab" | "menuitem" | "option" | "other";
+
+export interface ElementInfo {
+  index: number;
+  occurrence: number;
+  role: ElementRole;
+  tag: string;
+  name: string;
+  aria_label: string;
+  placeholder: string;
+  input_type: string | null;
+  href: string | null;
+  disabled: boolean;
+  checked: boolean;
+  visible: boolean;
+  box: Record<string, number> | null;
+}
+
+export interface PageObservation {
+  observation_id: string;
+  tab_id: string;
+  url: string;
+  title: string;
+  visible_text: string;
+  elements: ElementInfo[];
+  captured_at: string;
+  truncated_elements: boolean;
+  truncated_text: boolean;
+  is_authenticated: boolean | null;
+}
+
+export interface TabInfo {
+  tab_id: string;
+  url: string;
+  title: string;
+  state: TabState;
+  is_active: boolean;
+  created_at: string;
+  last_observation_id: string | null;
+}
+
+export interface ActionResult {
+  ok: boolean;
+  action: string;
+  message: string;
+  tab_id: string | null;
+  observation: PageObservation | null;
+  error_code: string | null;
+}
+
+export type DownloadStatus = "pending" | "approved" | "saved" | "denied" | "failed";
+
+export interface DownloadRecord {
+  download_id: string;
+  tab_id: string | null;
+  url: string;
+  suggested_filename: string;
+  saved_path: string | null;
+  size_bytes: number | null;
+  approved: boolean;
+  status: DownloadStatus;
+  error_message: string | null;
+  created_at: string;
+}
+
+export interface BrowserAvailability {
+  available: boolean;
+  reason: string | null;
+  browser_version: string | null;
+  channel: string | null;
+  headless_default: boolean;
+  details: Record<string, unknown>;
+}
+
+export interface BrowserSession {
+  id: number;
+  public_id: string;
+  label: string | null;
+  profile_name: string;
+  channel: string | null;
+  headless: boolean;
+  user_agent: string | null;
+  started_at: string;
+  last_active_at: string;
+  closed_at: string | null;
+  exit_reason: string | null;
+  initial_url: string | null;
+  is_live: boolean;
+  tabs: TabInfo[];
+  active_tab_id: string | null;
+}
+
+export interface BrowserSessionList {
+  items: BrowserSession[];
+  total: number;
+}
+
+export interface BrowserSessionCreate {
+  label?: string | null;
+  profile_name?: string;
+  headless?: boolean | null;
+  channel?: string | null;
+  initial_url?: string | null;
+}
+
+export interface BrowserTabList {
+  session_id: string;
+  items: TabInfo[];
+  total: number;
+  active_tab_id: string | null;
+}
+
+export interface ObserveResponse {
+  observation: PageObservation;
+}
+
+export interface ScreenshotResponse {
+  tab_id: string;
+  mime: string;
+  data_base64: string;
+  truncated: boolean;
+  size_bytes: number;
+}
+
+export interface DownloadList {
+  session_id: string;
+  items: DownloadRecord[];
+  total: number;
 }

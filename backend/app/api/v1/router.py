@@ -8,6 +8,7 @@ from . import (
     agent,
     approvals,
     audit,
+    browser,
     capabilities,
     conversations,
     documents,
@@ -43,3 +44,4 @@ api_router.include_router(filesystem.router, tags=["filesystem"])
 api_router.include_router(search.router, tags=["search"])
 api_router.include_router(knowledge.router, tags=["knowledge"])
 api_router.include_router(documents.router, tags=["documents"])
+api_router.include_router(browser.router, tags=["browser"])

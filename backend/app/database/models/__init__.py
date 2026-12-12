@@ -5,6 +5,7 @@ from __future__ import annotations
 from .agent_plan import AgentPlan, AgentPlanStep
 from .approval import Approval
 from .audit_event import AuditEvent
+from .browser_session import BrowserSession
 from .chunk_embedding import ChunkEmbedding
 from .conversation import Conversation
 from .execution_step import ExecutionStep
@@ -28,6 +29,7 @@ __all__ = [
     "AgentPlanStep",
     "Approval",
     "AuditEvent",
+    "BrowserSession",
     "ChunkEmbedding",
     "Conversation",
     "DiscoveredModel",

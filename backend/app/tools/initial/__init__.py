@@ -1,12 +1,13 @@
 """Registration of all built-in tools.
 
-Idempotent: a tool already in the registry is skipped. The registry
-itself raises on duplicate ids, so calling ``register_all_tools`` twice
-is safe. Called from the application lifespan.
+Composes Phase 3 base tools, Phase 4 filesystem and document tools, and
+Phase 5 browser tools. Idempotent — a tool already in the registry is
+skipped. Called from the application lifespan.
 """
 
 from __future__ import annotations
 
+from ..browser import register_browser_tools
 from ..documents import register_document_tools
 from ..filesystem import register_filesystem_tools
 from ..registry import ToolRegistry
@@ -33,7 +34,6 @@ _INITIAL_TOOLS = (
 
 
 def register_initial_tools(registry: ToolRegistry) -> int:
-    """Register Phase 3 base tools and Phase 4 tools."""
     count = 0
     for tool_cls in _INITIAL_TOOLS:
         if tool_cls.id in registry:
@@ -42,6 +42,7 @@ def register_initial_tools(registry: ToolRegistry) -> int:
         count += 1
     count += register_filesystem_tools(registry)
     count += register_document_tools(registry)
+    count += register_browser_tools(registry)
     return count
 
 

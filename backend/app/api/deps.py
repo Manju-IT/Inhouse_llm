@@ -8,6 +8,7 @@ from fastapi import Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agent.events import EventBus
+from ..browser.manager import BrowserSessionManager
 from ..config import Settings
 from ..indexing.service import IndexService
 from ..llm.manager import LLMManager
@@ -125,3 +126,13 @@ def get_provider_registry(request: Request) -> ProviderRegistry:
             detail="Provider registry is not initialized.",
         )
     return registry
+
+
+def get_browser_manager(request: Request) -> BrowserSessionManager:
+    manager = getattr(request.app.state, "browser_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Browser manager is not initialized.",
+        )
+    return manager

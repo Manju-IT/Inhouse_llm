@@ -31,6 +31,7 @@ from ..database.enums import RiskLevel
 if TYPE_CHECKING:  # pragma: no cover
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+    from ..browser.manager import BrowserSessionManager
     from ..documents.registry import ExtractorRegistry
     from ..search.service import SearchService
     from ..services.document_service import DocumentService
@@ -79,11 +80,15 @@ class ToolServices:
 
     A tool requiring an unavailable service should raise
     ToolPermanentError with code='unavailable'.
+    
+    Type hints are stringified to avoid importing application packages
+    at module load time and potentially introducing circular imports.
     """
 
     extractor_registry: ExtractorRegistry | None = None
     search_service: SearchService | None = None
     document_service: DocumentService | None = None
+    browser_manager: BrowserSessionManager | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +154,8 @@ class Tool(ABC):
         Raise ToolPermanentError for non-retryable failures.
         Raise ToolRecoverableError for retryable failures.
         """
+
+        raise NotImplementedError
 
 
 def serialize_output(output: BaseModel) -> dict[str, Any]:

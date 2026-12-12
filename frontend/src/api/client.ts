@@ -1,20 +1,29 @@
 import type {
+  ActionResult,
   AgentStatus,
   Approval,
   ApprovalList,
   ApprovalStatus,
   AuditEventList,
+  BrowserAvailability,
+  BrowserSession,
+  BrowserSessionCreate,
+  BrowserSessionList,
+  BrowserTabList,
   CancelResponse,
   CapabilitiesResponse,
   ChatRequest,
   ChatResponse,
+  ClickRequest,
   CompareResult,
   Conversation,
   ConversationList,
   DirectoryListing,
   DocumentRead,
+  DownloadList,
   DriveInfo,
   ExecutionStepDetailList,
+  FillRequest,
   HealthResponse,
   IndexCancelResponse,
   IndexRun,
@@ -28,10 +37,16 @@ import type {
   ModelListResponse,
   ModelMetadata,
   ModelPreferences,
+  NavigateRequest,
+  ObserveResponse,
+  PageObservation,
   PlanList,
+  PressKeyRequest,
   ProviderConfig,
   ProviderStatus,
   RuntimeInfo,
+  ScreenshotResponse,
+  ScrollRequest,
   SearchProviderStatusList,
   SearchRequest,
   SearchResults,
@@ -39,9 +54,11 @@ import type {
   SearchRootCreate,
   SearchRootList,
   SearchRootUpdate,
+  SelectRequest,
   SessionResponse,
   StreamEvent,
   SupportedFormats,
+  TabInfo,
   Task,
   TaskEvent,
   TaskEventList,
@@ -187,7 +204,7 @@ export const apiClient = {
   capabilities(): Promise<CapabilitiesResponse> { return fetchJson("/api/v1/capabilities"); },
   session(): Promise<SessionResponse> { return fetchSessionToken(); },
 
-  // --- user settings ---------------------------------------------------
+  // --- settings --------------------------------------------------------
   getSettings(): Promise<UserSettings> { return fetchJson("/api/v1/settings"); },
   updateSettings(partial: Partial<UserSettings>): Promise<UserSettings> {
     return fetchJson("/api/v1/settings", { method: "PUT", body: JSON.stringify(partial) }, true);
@@ -253,18 +270,13 @@ export const apiClient = {
       );
     }
     if (!response.body) throw new ApiError("no_stream", "Empty stream body.", 0);
-    try {
-      for await (const rawFrame of parseSseFrames(response.body)) {
-        const parsed = parseSseFrame(rawFrame);
-        if (!parsed) continue;
-        try {
-          const event = JSON.parse(parsed.data) as TaskEvent;
-          handlers.onEvent(event);
-        } catch { /* skip malformed */ }
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      throw err;
+    for await (const rawFrame of parseSseFrames(response.body)) {
+      const parsed = parseSseFrame(rawFrame);
+      if (!parsed) continue;
+      try {
+        const event = JSON.parse(parsed.data) as TaskEvent;
+        handlers.onEvent(event);
+      } catch { /* skip malformed */ }
     }
   },
 
@@ -427,7 +439,7 @@ export const apiClient = {
     return fetchJson("/api/v1/agent/status");
   },
 
-  // --- search (Phase 4) ------------------------------------------------
+  // --- search ----------------------------------------------------------
   search(payload: SearchRequest): Promise<SearchResults> {
     return fetchJson("/api/v1/search", { method: "POST", body: JSON.stringify(payload) });
   },
@@ -435,7 +447,7 @@ export const apiClient = {
     return fetchJson("/api/v1/search/providers");
   },
 
-  // --- filesystem (Phase 4) --------------------------------------------
+  // --- filesystem ------------------------------------------------------
   listDrives(): Promise<DriveInfo[]> { return fetchJson("/api/v1/filesystem/drives"); },
   listUserFolders(): Promise<UserFolder[]> { return fetchJson("/api/v1/filesystem/user-folders"); },
   listSearchRoots(): Promise<SearchRootList> {
@@ -472,7 +484,7 @@ export const apiClient = {
     );
   },
 
-  // --- documents (Phase 4) ---------------------------------------------
+  // --- documents -------------------------------------------------------
   readDocument(path: string, maxChars?: number): Promise<DocumentRead> {
     return fetchJson(
       "/api/v1/documents/read",
@@ -489,7 +501,7 @@ export const apiClient = {
     );
   },
 
-  // --- knowledge (Phase 4) ---------------------------------------------
+  // --- knowledge -------------------------------------------------------
   knowledgeSummary(): Promise<IndexSummary> {
     return fetchJson("/api/v1/knowledge/summary");
   },
@@ -512,4 +524,144 @@ export const apiClient = {
   cancelIndexing(): Promise<IndexCancelResponse> {
     return fetchJson("/api/v1/knowledge/index/cancel", { method: "POST" }, true);
   },
-};
+
+  // --- browser (Phase 5) -----------------------------------------------
+  browserAvailability(): Promise<BrowserAvailability> {
+    return fetchJson("/api/v1/browser/availability");
+  },
+  listBrowserSessions(limit = 20): Promise<BrowserSessionList> {
+    return fetchJson(`/api/v1/browser/sessions?limit=${limit}`);
+  },
+  launchBrowser(payload: BrowserSessionCreate): Promise<BrowserSession> {
+    return fetchJson(
+      "/api/v1/browser/sessions",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  closeBrowser(): Promise<void> {
+    return fetchJson("/api/v1/browser/sessions/current", { method: "DELETE" }, true);
+  },
+  listBrowserTabs(): Promise<BrowserTabList> {
+    return fetchJson("/api/v1/browser/tabs");
+  },
+  openBrowserTab(url: string | null): Promise<TabInfo> {
+    return fetchJson(
+      "/api/v1/browser/tabs",
+      { method: "POST", body: JSON.stringify({ url }) },
+      true,
+    );
+  },
+  closeBrowserTab(tabId: string): Promise<void> {
+    return fetchJson(
+      `/api/v1/browser/tabs/${encodeURIComponent(tabId)}`,
+      { method: "DELETE" },
+      true,
+    );
+  },
+  switchBrowserTab(tabId: string): Promise<TabInfo> {
+    return fetchJson(
+      "/api/v1/browser/tabs/active",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+      true,
+    );
+  },
+  browserNavigate(payload: NavigateRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/navigate",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserBack(tabId: string): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/back",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+      true,
+    );
+  },
+  browserForward(tabId: string): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/forward",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+      true,
+    );
+  },
+  browserRefresh(tabId: string): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/refresh",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+      true,
+    );
+  },
+  browserObserve(tabId: string): Promise<ObserveResponse> {
+    return fetchJson(
+      "/api/v1/browser/observe",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+    );
+  },
+  browserClick(payload: ClickRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/click",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserFill(payload: FillRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/fill",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserSelect(payload: SelectRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/select",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserPressKey(payload: PressKeyRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/press",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserScroll(payload: ScrollRequest): Promise<ActionResult> {
+    return fetchJson(
+      "/api/v1/browser/scroll",
+      { method: "POST", body: JSON.stringify(payload) },
+      true,
+    );
+  },
+  browserExtractLinks(tabId: string): Promise<Record<string, unknown>> {
+    return fetchJson(
+      "/api/v1/browser/links",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+    );
+  },
+  browserExtractTables(tabId: string): Promise<Record<string, unknown>> {
+    return fetchJson(
+      "/api/v1/browser/tables",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
+    );
+  },
+  browserScreenshot(tabId: string, fullPage = false): Promise<ScreenshotResponse> {
+    return fetchJson(
+      "/api/v1/browser/screenshot",
+      { method: "POST", body: JSON.stringify({ tab_id: tabId, full_page: fullPage }) },
+    );
+  },
+  listBrowserDownloads(tabId?: string): Promise<DownloadList> {
+    const suffix = tabId ? `?tab_id=${encodeURIComponent(tabId)}` : "";
+    return fetchJson(`/api/v1/browser/downloads${suffix}`);
+  },
+  openBrowserDownload(downloadId: string): Promise<Record<string, unknown>> {
+    return fetchJson(
+      `/api/v1/browser/downloads/${encodeURIComponent(downloadId)}/open`,
+      { method: "POST" },
+      true,
+    );
+  },
+};  

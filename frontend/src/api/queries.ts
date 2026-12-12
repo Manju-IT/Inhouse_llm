@@ -2,13 +2,20 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "./client";
 import type {
   ApprovalStatus,
+  BrowserSessionCreate,
   ChatRequest,
+  ClickRequest,
+  FillRequest,
   IndexStartRequest,
   ModelPreferences,
+  NavigateRequest,
+  PressKeyRequest,
   ProviderConfig,
+  ScrollRequest,
   SearchRequest,
   SearchRootCreate,
   SearchRootUpdate,
+  SelectRequest,
   TaskStatus,
   UserSettings,
 } from "./types";
@@ -273,7 +280,7 @@ export function useAgentStatus() {
   });
 }
 
-// --- search (Phase 4) --------------------------------------------------
+// --- search ------------------------------------------------------------
 
 export function useSearch() {
   return useMutation({
@@ -288,7 +295,7 @@ export function useSearchProviders() {
   });
 }
 
-// --- filesystem (Phase 4) ---------------------------------------------
+// --- filesystem --------------------------------------------------------
 
 export function useDrives() {
   return useQuery({
@@ -343,7 +350,7 @@ export function useBrowseDirectory() {
   });
 }
 
-// --- documents (Phase 4) ----------------------------------------------
+// --- documents ---------------------------------------------------------
 
 export function useReadDocument() {
   return useMutation({
@@ -358,7 +365,7 @@ export function useCompareDocuments() {
   });
 }
 
-// --- knowledge (Phase 4) ----------------------------------------------
+// --- knowledge --------------------------------------------------------
 
 export function useKnowledgeSummary() {
   return useQuery({
@@ -406,5 +413,186 @@ export function useCancelIndexing() {
       qc.invalidateQueries({ queryKey: ["knowledgeStatus"] });
       qc.invalidateQueries({ queryKey: ["indexRuns"] });
     },
+  });
+}
+
+// --- browser (Phase 5) -------------------------------------------------
+
+export function useBrowserAvailability() {
+  return useQuery({
+    queryKey: ["browserAvailability"],
+    queryFn: () => apiClient.browserAvailability(),
+    // Probe is expensive on first call (headless Chromium launch) but
+    // cached server-side; 60s refresh is enough for the UI.
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+export function useBrowserSessions(limit = 20) {
+  return useQuery({
+    queryKey: ["browserSessions", limit],
+    queryFn: () => apiClient.listBrowserSessions(limit),
+    refetchInterval: 10_000,
+  });
+}
+
+export function useLaunchBrowser() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: BrowserSessionCreate) => apiClient.launchBrowser(payload),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["browserSessions"] });
+      qc.invalidateQueries({ queryKey: ["browserTabs"] });
+      qc.invalidateQueries({ queryKey: ["browserAvailability"] });
+    },
+  });
+}
+
+export function useCloseBrowser() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiClient.closeBrowser(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["browserSessions"] });
+      qc.invalidateQueries({ queryKey: ["browserTabs"] });
+      qc.invalidateQueries({ queryKey: ["browserDownloads"] });
+      qc.invalidateQueries({ queryKey: ["browserAvailability"] });
+    },
+  });
+}
+
+export function useBrowserTabs() {
+  return useQuery({
+    queryKey: ["browserTabs"],
+    queryFn: () => apiClient.listBrowserTabs(),
+    refetchInterval: 5_000,
+    retry: 1,
+  });
+}
+
+export function useOpenBrowserTab() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (url: string | null) => apiClient.openBrowserTab(url),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useCloseBrowserTab() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.closeBrowserTab(tabId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useSwitchBrowserTab() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.switchBrowserTab(tabId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserNavigate() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: NavigateRequest) => apiClient.browserNavigate(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserBack() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.browserBack(tabId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserForward() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.browserForward(tabId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserRefresh() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.browserRefresh(tabId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserObserve() {
+  return useMutation({
+    mutationFn: (tabId: string) => apiClient.browserObserve(tabId),
+  });
+}
+
+export function useBrowserClick() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ClickRequest) => apiClient.browserClick(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserFill() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: FillRequest) => apiClient.browserFill(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserSelect() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: SelectRequest) => apiClient.browserSelect(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserPressKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: PressKeyRequest) => apiClient.browserPressKey(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserScroll() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ScrollRequest) => apiClient.browserScroll(payload),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserTabs"] }),
+  });
+}
+
+export function useBrowserScreenshot() {
+  return useMutation({
+    mutationFn: (args: { tabId: string; fullPage?: boolean }) =>
+      apiClient.browserScreenshot(args.tabId, args.fullPage ?? false),
+  });
+}
+
+export function useBrowserDownloads(tabId?: string) {
+  return useQuery({
+    queryKey: ["browserDownloads", tabId ?? "all"],
+    queryFn: () => apiClient.listBrowserDownloads(tabId),
+    refetchInterval: 5_000,
+    retry: 1,
+  });
+}
+
+export function useOpenBrowserDownload() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (downloadId: string) => apiClient.openBrowserDownload(downloadId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["browserDownloads"] }),
   });
 }
