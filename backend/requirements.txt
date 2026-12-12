@@ -1,0 +1,31 @@
+# PersonalOS AI backend dependencies.
+
+# --- Core ------------------------------------------------------------
+fastapi>=0.115.6,<0.116
+uvicorn[standard]>=0.34.0,<0.35
+pydantic>=2.10.4,<2.11
+pydantic-settings>=2.7.0,<2.8
+SQLAlchemy>=2.0.36,<2.1
+alembic>=1.14.0,<1.15
+aiosqlite>=0.20.0,<0.21
+httpx>=0.28.1,<0.29
+platformdirs>=4.3.6,<5
+python-multipart>=0.0.20,<0.1
+
+# --- Phase 4: document extraction ------------------------------------
+pymupdf>=1.24.0,<2
+python-docx>=1.1.0,<2
+openpyxl>=3.1.5,<4
+python-pptx>=1.0.2,<2
+
+# --- Phase 4: filesystem watching ------------------------------------
+watchdog>=4.0.0,<6
+
+# --- Phase 5: browser automation -------------------------------------
+# Playwright is required for browser automation. After installing, run
+#   python -m playwright install chromium
+# once to download the Chromium binary.
+# Optional channels (Chrome, Edge) require the corresponding browser to
+# be installed on the machine and are selected with
+# PERSONALOS_BROWSER_CHANNEL=chrome or =msedge.
+playwright>=1.48.0,<2

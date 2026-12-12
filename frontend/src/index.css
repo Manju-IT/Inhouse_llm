@@ -1,0 +1,47 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --surface: 255 255 255;
+  --surface-muted: 244 244 245;
+  --border: 228 228 231;
+  --fg: 24 24 27;
+  --fg-muted: 82 82 91;
+  --accent: 37 99 235;
+  --accent-fg: 255 255 255;
+  --danger: 220 38 38;
+  --success: 22 163 74;
+  --warning: 217 119 6;
+}
+
+.dark {
+  --surface: 24 24 27;
+  --surface-muted: 39 39 42;
+  --border: 63 63 70;
+  --fg: 244 244 245;
+  --fg-muted: 161 161 170;
+  --accent: 96 165 250;
+  --accent-fg: 15 23 42;
+  --danger: 248 113 113;
+  --success: 74 222 128;
+  --warning: 251 191 36;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: rgb(var(--surface));
+  color: rgb(var(--fg));
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}

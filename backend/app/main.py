@@ -1,0 +1,308 @@
+"""FastAPI application factory and lifespan management for PersonalOS AI.
+
+Startup order:
+
+1. settings, directories, logging, session token
+2. engine + migrations
+3. LLM manager + concurrency override from provider config
+4. tool registry (Phase 3 base + Phase 4 filesystem/document)
+5. Phase 4 singletons (extractor registry, provider registry,
+   search service, document service, index service)
+6. event bus + agent orchestrator (services threaded)
+7. background task runner (agent)
+8. index worker (periodic reconciliation) + filesystem watcher
+
+Shutdown stops in reverse order. Every step is individually guarded so
+one failure cannot block the rest.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from .agent.events import EventBus
+from .agent.orchestrator import AgentOrchestrator
+from .api.v1.router import api_router
+from .config import Settings, get_settings
+from .database.init import run_migrations
+from .database.repositories import ModelRepository
+from .database.session import create_engine, create_session_factory
+from .documents.registry import default_registry as extractor_registry
+from .errors import register_exception_handlers
+from .indexing.service import IndexService
+from .indexing.watcher import FilesystemWatcher
+from .llm.manager import LLMManager
+from .logging_config import configure_logging, request_id_var
+from .search.providers.registry import ProviderRegistry
+from .search.service import SearchService
+from .services.document_service import DocumentService
+from .tools.initial import register_initial_tools
+from .tools.registry import default_registry as tool_registry
+from .workers.index_worker import IndexWorker
+from .workers.task_runner import TaskRunner
+
+
+logger = logging.getLogger(__name__)
+
+
+def _register_lifespan(app: FastAPI) -> None:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        settings: Settings = get_settings()
+        settings.ensure_directories()
+        configure_logging(settings.logging_level)
+
+        logger.info(
+            "personalos.startup",
+            extra={
+                "version": settings.app_version,
+                "environment": settings.environment,
+                "data_dir": str(settings.data_dir),
+                "database_path": str(settings.database_path),
+                "host": settings.host,
+                "port": settings.port,
+            },
+        )
+
+        _app.state.settings = settings
+        _app.state.run_token = uuid.uuid4().hex
+        _app.state.started_at = time.time()
+
+        engine = create_engine(settings)
+        session_factory = create_session_factory(engine)
+        _app.state.db_engine = engine
+        _app.state.session_factory = session_factory
+
+        try:
+            await asyncio.to_thread(run_migrations, settings)
+        except Exception:
+            logger.exception("db.migrations.failed")
+            _app.state.db_engine = None
+            _app.state.session_factory = None
+            try:
+                await engine.dispose()
+            except Exception:
+                logger.exception("db.engine.dispose_failed_after_migration_error")
+            raise
+
+        manager = LLMManager(settings)
+        await manager.start()
+        _app.state.llm_manager = manager
+
+        try:
+            async with session_factory() as session:
+                config = await ModelRepository(session).get_provider("ollama")
+                if config is not None and config.concurrency_limit != 1:
+                    await manager.reconfigure_concurrency(
+                        "ollama", config.concurrency_limit
+                    )
+        except Exception:
+            logger.exception("llm.startup_config_failed")
+
+        try:
+            registered = register_initial_tools(tool_registry)
+            logger.info(
+                "tools.registration_complete",
+                extra={"registered_now": registered, "total": len(tool_registry)},
+            )
+        except Exception:
+            logger.exception("tools.registration_failed")
+        _app.state.tool_registry = tool_registry
+
+        _app.state.extractor_registry = extractor_registry
+
+        provider_registry = ProviderRegistry(
+            session_factory=session_factory, settings=settings
+        )
+        search_service = SearchService(
+            session_factory=session_factory, settings=settings,
+            registry=provider_registry, manager=manager,
+        )
+        document_service = DocumentService(
+            settings=settings, extractor_registry=extractor_registry,
+            session_factory=session_factory,
+        )
+        index_service = IndexService(
+            session_factory=session_factory, settings=settings,
+            extractor_registry=extractor_registry,
+        )
+        _app.state.provider_registry = provider_registry
+        _app.state.search_service = search_service
+        _app.state.document_service = document_service
+        _app.state.index_service = index_service
+
+        event_bus = EventBus()
+        _app.state.event_bus = event_bus
+
+        orchestrator = AgentOrchestrator(
+            session_factory=session_factory, settings=settings,
+            registry=tool_registry, manager=manager, event_bus=event_bus,
+            extractor_registry=extractor_registry,
+            search_service=search_service,
+            document_service=document_service,
+        )
+        _app.state.agent_orchestrator = orchestrator
+
+        task_runner = TaskRunner(
+            session_factory=session_factory,
+            poll_interval_seconds=settings.task_queue_poll_seconds,
+            batch_size=1,
+        )
+        _app.state.task_runner = task_runner
+        try:
+            await task_runner.start(orchestrator.run)
+        except Exception:
+            logger.exception("task_runner.start_failed")
+
+        # Phase 4 background workers.
+        index_worker = IndexWorker(
+            session_factory=session_factory, settings=settings,
+            index_service=index_service,
+        )
+        _app.state.index_worker = index_worker
+        try:
+            await index_worker.start()
+        except Exception:
+            logger.exception("index_worker.start_failed")
+
+        watcher = FilesystemWatcher(
+            session_factory=session_factory, settings=settings,
+            index_service=index_service,
+        )
+        _app.state.watcher = watcher
+        try:
+            await watcher.start()
+        except Exception:
+            logger.exception("watcher.start_failed")
+
+        try:
+            yield
+        finally:
+            logger.info("personalos.shutdown")
+
+            watcher_ref: FilesystemWatcher | None = getattr(_app.state, "watcher", None)
+            if watcher_ref is not None:
+                try:
+                    await watcher_ref.stop()
+                except Exception:
+                    logger.exception("watcher.stop_failed")
+
+            index_worker_ref: IndexWorker | None = getattr(_app.state, "index_worker", None)
+            if index_worker_ref is not None:
+                try:
+                    await index_worker_ref.stop()
+                except Exception:
+                    logger.exception("index_worker.stop_failed")
+
+            runner: TaskRunner | None = getattr(_app.state, "task_runner", None)
+            if runner is not None:
+                try:
+                    await runner.stop()
+                except Exception:
+                    logger.exception("task_runner.stop_failed")
+
+            manager_ref: LLMManager | None = getattr(_app.state, "llm_manager", None)
+            if manager_ref is not None:
+                try:
+                    await manager_ref.stop()
+                except Exception:
+                    logger.exception("llm.stop_failed")
+
+            engine_ref = getattr(_app.state, "db_engine", None)
+            if engine_ref is not None:
+                try:
+                    await engine_ref.dispose()
+                except Exception:
+                    logger.exception("db.engine.dispose_failed")
+
+    app.router.lifespan_context = lifespan
+
+
+def _register_request_id_middleware(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def _request_id_middleware(request: Request, call_next):
+        incoming = request.headers.get("X-Request-ID")
+        request_id = incoming if incoming else uuid.uuid4().hex
+        token = request_id_var.set(request_id)
+        try:
+            response = await call_next(request)
+        finally:
+            request_id_var.reset(token)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+
+def _register_origin_guard(app: FastAPI, settings: Settings) -> None:
+    allowed = {origin.lower().rstrip("/") for origin in settings.allowed_origins}
+    state_changing_methods = {"POST", "PUT", "PATCH", "DELETE"}
+
+    @app.middleware("http")
+    async def _origin_guard(request: Request, call_next):
+        if request.method in state_changing_methods:
+            origin = request.headers.get("origin")
+            if origin:
+                normalized = origin.strip().rstrip("/").lower()
+                if normalized not in allowed:
+                    logger.warning(
+                        "security.origin.rejected",
+                        extra={"origin": origin, "path": request.url.path},
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "origin_not_allowed",
+                                "message": "Origin is not in the allowed list.",
+                                "request_id": request_id_var.get(),
+                                "details": {"origin": origin},
+                            }
+                        },
+                    )
+        return await call_next(request)
+
+
+def _register_cors(app: FastAPI, settings: Settings) -> None:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.allowed_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["X-Request-ID", "X-Inference-Request-Id"],
+        max_age=600,
+    )
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        docs_url="/docs",
+        redoc_url=None,
+        openapi_url="/openapi.json",
+    )
+
+    _register_cors(app, settings)
+    _register_origin_guard(app, settings)
+    _register_request_id_middleware(app)
+
+    register_exception_handlers(app)
+    _register_lifespan(app)
+
+    app.include_router(api_router, prefix="/api/v1")
+
+    return app
+
+
+app = create_app()
