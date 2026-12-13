@@ -831,3 +831,171 @@ export interface DownloadList {
   items: DownloadRecord[];
   total: number;
 }
+
+// --- Phase 6: integrations ---------------------------------------------
+
+export type IntegrationProviderName =
+  | "gmail"
+  | "outlook"
+  | "gdrive"
+  | "google_calendar"
+  | "outlook_calendar";
+
+export type IntegrationCategory = "email" | "drive" | "calendar";
+
+export type IntegrationStatusValue =
+  | "disconnected" | "connected" | "needs_reauth" | "error";
+
+export type IntegrationAuthKind = "api" | "browser";
+
+export type IntegrationCapability =
+  | "email_search" | "email_read" | "email_attachments" | "email_open"
+  | "drive_search" | "drive_read" | "drive_download"
+  | "calendar_read" | "calendar_details";
+
+export type IntegrationItemType = "email" | "file" | "event";
+
+export interface ConnectionInstructions {
+  provider: IntegrationProviderName;
+  display_name: string;
+  category: IntegrationCategory;
+  requires_configuration: boolean;
+  configuration_hint: string | null;
+  requires_authorization: boolean;
+  authorization_hint: string | null;
+  supported_auth_kinds: IntegrationAuthKind[];
+  capabilities: IntegrationCapability[];
+  available_now: boolean;
+  unavailable_reason: string | null;
+}
+
+export interface IntegrationProviderList {
+  items: ConnectionInstructions[];
+  total: number;
+}
+
+export interface IntegrationAccount {
+  id: number;
+  provider: IntegrationProviderName;
+  account_key: string;
+  display_name: string | null;
+  email: string | null;
+  avatar_url: string | null;
+  status: IntegrationStatusValue;
+  auth_kind: IntegrationAuthKind;
+  scopes: string[];
+  token_expires_at: string | null;
+  last_refresh_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AccountList {
+  items: IntegrationAccount[];
+  total: number;
+}
+
+export interface OAuthStartResponse {
+  provider: IntegrationProviderName;
+  authorization_url: string;
+  state: string;
+  redirect_uri: string;
+  expires_in_seconds: number;
+}
+
+export interface CredentialBackendStatus {
+  available: boolean;
+  backend_name: string;
+  reason: string | null;
+}
+
+export interface IntegrationSearchRequest {
+  provider: IntegrationProviderName;
+  account_id?: number | null;
+  query?: string | null;
+  limit?: number;
+  page_token?: string | null;
+  from_?: string | null;
+  to?: string | null;
+  subject?: string | null;
+  has_attachments?: boolean | null;
+  after?: string | null;
+  before?: string | null;
+  mime_types?: string[] | null;
+  file_extensions?: string[] | null;
+  modified_after?: string | null;
+  modified_before?: string | null;
+  time_min?: string | null;
+  time_max?: string | null;
+  calendar_id?: string | null;
+  raw_query?: string | null;
+}
+
+export type RetrievalStatus = "api" | "browser" | "partial";
+
+export interface IntegrationHit {
+  provider: IntegrationProviderName;
+  account_key: string;
+  item_id: string;
+  item_type: IntegrationItemType;
+  title: string;
+  snippet: string;
+  sender: string | null;
+  recipients: string[];
+  received_at: string | null;
+  modified_at: string | null;
+  url: string | null;
+  has_attachments: boolean;
+  attachment_count: number;
+  metadata: Record<string, unknown>;
+  match_reasons: string[];
+  retrieval_status: RetrievalStatus;
+}
+
+export interface IntegrationSearchResults {
+  provider: IntegrationProviderName;
+  account_key: string;
+  query: string | null;
+  total: number;
+  next_page_token: string | null;
+  hits: IntegrationHit[];
+}
+
+export interface AttachmentRef {
+  item_id: string;
+  attachment_id: string;
+  filename: string;
+  mime_type: string | null;
+  size_bytes: number | null;
+  is_inline: boolean;
+}
+
+export interface IntegrationAttachmentList {
+  provider: IntegrationProviderName;
+  item_id: string;
+  items: AttachmentRef[];
+  total: number;
+}
+
+export interface DownloadResult {
+  provider: IntegrationProviderName;
+  account_key: string;
+  item_id: string;
+  attachment_id: string;
+  filename: string;
+  local_path: string;
+  size_bytes: number;
+  content_hash: string | null;
+  parent_title: string | null;
+  parent_url: string | null;
+  extraction_status: string;
+  extracted_text: string;
+  extracted_char_count: number;
+  extracted_word_count: number;
+  extracted_sections: number;
+  document_kind: string;
+  truncated: boolean;
+  extraction_error: string | null;
+  deduped: boolean;
+}

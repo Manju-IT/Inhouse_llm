@@ -1,10 +1,8 @@
 """Central configuration for PersonalOS AI.
 
-Phase 4 additions:
-
-- indexing / extraction / search / semantic-search bounds.
-- approved roots remains the absolute filesystem boundary; SearchRoot
-  rows must live within it.
+Phase 6 adds an ``integrations_*`` block. OAuth client IDs and secrets
+are supplied by the user via environment variables. No client IDs or
+secrets are hardcoded.
 """
 
 from __future__ import annotations
@@ -72,6 +70,7 @@ class Settings(BaseSettings):
     cache_dirname: str = "cache"
     attachments_dirname: str = "attachments"
     browser_profiles_dirname: str = "browser_profiles"
+    browser_downloads_dirname: str = "browser_downloads"
     logs_dirname: str = "logs"
 
     # --- Logging -------------------------------------------------------
@@ -101,40 +100,69 @@ class Settings(BaseSettings):
     # --- Phase 4: indexing ---------------------------------------------
     indexing_enabled: bool = True
     watch_enabled: bool = True
-    index_max_file_size_bytes: int = Field(
-        default=50 * 1024 * 1024, ge=1024
-    )
-    index_max_extracted_chars: int = Field(
-        default=500_000, ge=1000
-    )
+    index_max_file_size_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    index_max_extracted_chars: int = Field(default=500_000, ge=1000)
     index_chunk_size_chars: int = Field(default=1500, ge=200, le=10000)
     index_chunk_overlap_chars: int = Field(default=200, ge=0, le=2000)
     index_batch_size: int = Field(default=50, ge=1, le=1000)
     index_poll_seconds: float = Field(default=1.0, gt=0.0)
     index_extractor_timeout_seconds: float = Field(default=30.0, gt=0.0)
     index_max_archive_entries: int = Field(default=500, ge=1, le=10000)
-    index_max_archive_total_bytes: int = Field(
-        default=200 * 1024 * 1024, ge=1024
-    )
-
-    # --- Phase 4: watch ------------------------------------------------
+    index_max_archive_total_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
     watch_debounce_seconds: float = Field(default=2.0, gt=0.0)
     watch_queue_max: int = Field(default=500, ge=1, le=10000)
     watch_reconcile_interval_seconds: float = Field(default=300.0, gt=0.0)
-
-    # --- Phase 4: search -----------------------------------------------
-    search_provider: str = "auto"  # "auto" | "python" | "everything"
-    everything_es_path: str | None = None  # path to es.exe if installed
+    search_provider: str = "auto"
+    everything_es_path: str | None = None
     search_default_limit: int = Field(default=50, ge=1, le=1000)
     search_max_limit: int = Field(default=500, ge=1, le=10000)
     search_max_filename_scan: int = Field(default=50_000, ge=100, le=1_000_000)
-
-    # --- Phase 4: semantic ---------------------------------------------
-    embedding_model: str | None = None  # falls back to ModelPreference
+    embedding_model: str | None = None
     embedding_batch_size: int = Field(default=16, ge=1, le=256)
     embedding_max_chars_per_chunk: int = Field(default=8000, ge=100, le=100_000)
     semantic_top_k: int = Field(default=30, ge=1, le=500)
     fusion_alpha: float = Field(default=0.6, ge=0.0, le=1.0)
+
+    # --- Phase 5: browser automation -----------------------------------
+    browser_channel: str | None = None
+    browser_headless: bool = False
+    browser_navigation_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    browser_action_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    browser_max_observation_elements: int = Field(default=400, ge=10, le=2000)
+    browser_max_observation_text_chars: int = Field(default=5000, ge=200, le=50_000)
+    browser_max_download_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+    browser_user_agent_suffix: str = "PersonalOS-AI/0.1"
+    browser_allowed_download_extensions: list[str] | None = None
+
+    # --- Phase 6: integrations -----------------------------------------
+    integrations_enabled: bool = True
+
+    google_oauth_client_id: str | None = None
+    google_oauth_client_secret: str | None = None
+
+    microsoft_oauth_client_id: str | None = None
+    microsoft_oauth_client_secret: str | None = None
+    microsoft_oauth_tenant: str = "common"
+
+    oauth_callback_host: str = "127.0.0.1"
+    oauth_callback_port: int = Field(default=8765, ge=1, le=65535)
+    oauth_callback_path_prefix: str = "/api/v1/integrations/oauth/callback"
+    oauth_state_ttl_seconds: int = Field(default=600, ge=30, le=3600)
+
+    keyring_service_prefix: str = "personalos-ai"
+
+    attachment_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+    attachment_allowed_extensions: list[str] | None = None
+
+    email_default_limit: int = Field(default=25, ge=1, le=100)
+    email_max_limit: int = Field(default=200, ge=1, le=500)
+    email_body_max_chars: int = Field(default=200_000, ge=1000)
+
+    drive_default_limit: int = Field(default=25, ge=1, le=100)
+    drive_max_limit: int = Field(default=200, ge=1, le=500)
+    drive_export_max_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
+
+    calendar_default_limit: int = Field(default=50, ge=1, le=200)
 
     # --- Validators ----------------------------------------------------
     @field_validator("approved_roots", mode="after")
@@ -183,6 +211,33 @@ class Settings(BaseSettings):
         normalized = value.strip().lower()
         return normalized if normalized in {"auto", "python", "everything"} else "auto"
 
+    @field_validator("browser_channel", mode="after")
+    @classmethod
+    def _normalize_browser_channel(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if normalized in {"", "bundled", "chromium", "none"}:
+            return None
+        return normalized if normalized in {"chrome", "msedge"} else None
+
+    @field_validator("microsoft_oauth_tenant", mode="after")
+    @classmethod
+    def _normalize_microsoft_tenant(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in {"common", "organizations", "consumers"}:
+            return normalized
+        # Specific tenant id — pass through as-is (GUIDs).
+        return value.strip()
+
+    @field_validator("oauth_callback_path_prefix", mode="after")
+    @classmethod
+    def _normalize_callback_prefix(cls, value: str) -> str:
+        normalized = value.strip() or "/api/v1/integrations/oauth/callback"
+        if not normalized.startswith("/"):
+            normalized = "/" + normalized
+        return normalized.rstrip("/")
+
     # --- Derived paths -------------------------------------------------
     @property
     def database_path(self) -> Path:
@@ -205,8 +260,24 @@ class Settings(BaseSettings):
         return self.data_dir / self.browser_profiles_dirname
 
     @property
+    def browser_downloads_dir(self) -> Path:
+        return self.data_dir / self.browser_downloads_dirname
+
+    @property
     def logs_dir(self) -> Path:
         return self.data_dir / self.logs_dirname
+
+    def oauth_callback_url(self, provider: str) -> str:
+        return (
+            f"http://{self.oauth_callback_host}:{self.oauth_callback_port}"
+            f"{self.oauth_callback_path_prefix}/{provider}"
+        )
+
+    def google_oauth_configured(self) -> bool:
+        return bool(self.google_oauth_client_id and self.google_oauth_client_secret)
+
+    def microsoft_oauth_configured(self) -> bool:
+        return bool(self.microsoft_oauth_client_id)
 
     def ensure_directories(self) -> None:
         for path in (
@@ -215,6 +286,7 @@ class Settings(BaseSettings):
             self.cache_dir,
             self.attachments_dir,
             self.browser_profiles_dir,
+            self.browser_downloads_dir,
             self.logs_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)

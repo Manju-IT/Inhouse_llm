@@ -1,13 +1,7 @@
 """Top-level orchestrator.
 
-Phase 3 behaviour preserved. Phase 4 added three service references
-threaded into the executor. Phase 5 adds ``browser_manager`` so that
-browser tools can reach the live session manager through
-:class:`ToolServices`.
-
-All service parameters are optional. If a service is ``None``, its
-tools report unavailable at execution time — the orchestrator itself
-does not change behaviour based on the presence of a service.
+Phase 6 adds ``integration_registry`` and ``attachment_service`` so
+integration tools can reach them through ``ToolServices``.
 """
 
 from __future__ import annotations
@@ -18,11 +12,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import Settings
-from ..database.enums import (
-    FinalStatus,
-    TaskEventKind,
-    TaskStatus,
-)
+from ..database.enums import FinalStatus, TaskEventKind, TaskStatus
 from ..database.models import AgentPlan, Task
 from ..database.repositories import (
     AgentPlanRepository,
@@ -43,6 +33,8 @@ from .service import AgentPersistenceService
 if TYPE_CHECKING:  # pragma: no cover
     from ..browser.manager import BrowserSessionManager
     from ..documents.registry import ExtractorRegistry
+    from ..integrations.attachments import AttachmentService
+    from ..integrations.registry import IntegrationRegistry
     from ..search.service import SearchService
     from ..services.document_service import DocumentService
 
@@ -68,6 +60,8 @@ class AgentOrchestrator:
         search_service: "SearchService | None" = None,
         document_service: "DocumentService | None" = None,
         browser_manager: "BrowserSessionManager | None" = None,
+        integration_registry: "IntegrationRegistry | None" = None,
+        attachment_service: "AttachmentService | None" = None,
     ) -> None:
         self.session_factory = session_factory
         self.settings = settings
@@ -78,6 +72,8 @@ class AgentOrchestrator:
         self.search_service = search_service
         self.document_service = document_service
         self.browser_manager = browser_manager
+        self.integration_registry = integration_registry
+        self.attachment_service = attachment_service
 
     def _services(self) -> ToolServices:
         return ToolServices(
@@ -85,6 +81,8 @@ class AgentOrchestrator:
             search_service=self.search_service,
             document_service=self.document_service,
             browser_manager=self.browser_manager,
+            integration_registry=self.integration_registry,
+            attachment_service=self.attachment_service,
         )
 
     async def run(self, task_id: int) -> None:
@@ -220,10 +218,6 @@ class AgentOrchestrator:
             )
             await executor.run()
 
-    # ------------------------------------------------------------------
-    # Planning
-    # ------------------------------------------------------------------
-
     async def _select_or_create_plan(
         self,
         *,
@@ -264,7 +258,6 @@ class AgentOrchestrator:
                     draft=draft,
                     event_writer=writer,
                 )
-
             if needs_replan:
                 state = latest_checkpoint.state_json or {}
                 observations = [
@@ -293,7 +286,6 @@ class AgentOrchestrator:
                     event_writer=writer,
                     is_replan=True,
                 )
-
             return latest_plan, _draft_from_plan(latest_plan)
 
         except PlanValidationError as exc:

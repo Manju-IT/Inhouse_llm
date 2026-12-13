@@ -1,11 +1,11 @@
-"""Enumerations used across persistence and business logic.
-
-Stored as string columns. Valid values are enforced at the service layer.
-"""
+"""Enumerations used across persistence and business logic."""
 
 from __future__ import annotations
 
 from enum import Enum
+
+
+# --- Phase 1 -----------------------------------------------------------
 
 
 class TaskStatus(str, Enum):
@@ -147,12 +147,10 @@ class TaskEventKind(str, Enum):
     TASK_PARTIALLY_COMPLETED = "task.partially_completed"
 
 
-# --- Phase 4 additions -------------------------------------------------
+# --- Phase 4 -----------------------------------------------------------
 
 
 class FileKind(str, Enum):
-    """Broad classification used by search filters and UI grouping."""
-
     DOCUMENT = "document"
     SOURCE_CODE = "source_code"
     IMAGE = "image"
@@ -165,8 +163,6 @@ class FileKind(str, Enum):
 
 
 class DocumentKind(str, Enum):
-    """Specific format. Drives the parser registry in Phase 4 Part 2."""
-
     PDF = "pdf"
     DOCX = "docx"
     XLSX = "xlsx"
@@ -183,12 +179,12 @@ class DocumentKind(str, Enum):
 
 
 class IndexStatus(str, Enum):
-    PENDING = "pending"          # discovered, not yet extracted
-    INDEXED = "indexed"          # extracted and chunked successfully
-    STALE = "stale"              # on disk but changed since last index
-    FAILED = "failed"            # extraction failed (see last_error)
-    EXCLUDED = "excluded"        # excluded by rule (too large, excluded ext, etc.)
-    DELETED = "deleted"          # no longer on disk; kept for audit
+    PENDING = "pending"
+    INDEXED = "indexed"
+    STALE = "stale"
+    FAILED = "failed"
+    EXCLUDED = "excluded"
+    DELETED = "deleted"
 
 
 class IndexRunStatus(str, Enum):
@@ -216,3 +212,52 @@ class SearchMode(str, Enum):
     FILENAME = "filename"
     CONTENT = "content"
     MIXED = "mixed"
+
+
+# --- Phase 6 -----------------------------------------------------------
+
+
+class IntegrationProvider(str, Enum):
+    """Concrete providers that Phase 6 implements or falls back from."""
+
+    GMAIL = "gmail"
+    OUTLOOK = "outlook"
+    GDRIVE = "gdrive"
+    GOOGLE_CALENDAR = "google_calendar"
+    OUTLOOK_CALENDAR = "outlook_calendar"
+
+
+class IntegrationCategory(str, Enum):
+    EMAIL = "email"
+    DRIVE = "drive"
+    CALENDAR = "calendar"
+
+
+class IntegrationStatus(str, Enum):
+    DISCONNECTED = "disconnected"
+    CONNECTED = "connected"
+    NEEDS_REAUTH = "needs_reauth"
+    ERROR = "error"
+
+
+class IntegrationAuthKind(str, Enum):
+    API = "api"
+    BROWSER = "browser"
+
+
+class IntegrationCapability(str, Enum):
+    EMAIL_SEARCH = "email_search"
+    EMAIL_READ = "email_read"
+    EMAIL_ATTACHMENTS = "email_attachments"
+    EMAIL_OPEN = "email_open"
+    DRIVE_SEARCH = "drive_search"
+    DRIVE_READ = "drive_read"
+    DRIVE_DOWNLOAD = "drive_download"
+    CALENDAR_READ = "calendar_read"
+    CALENDAR_DETAILS = "calendar_details"
+
+
+class IntegrationItemType(str, Enum):
+    EMAIL = "email"
+    FILE = "file"
+    EVENT = "event"

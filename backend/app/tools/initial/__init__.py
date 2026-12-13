@@ -1,8 +1,9 @@
 """Registration of all built-in tools.
 
-Composes Phase 3 base tools, Phase 4 filesystem and document tools, and
-Phase 5 browser tools. Idempotent — a tool already in the registry is
-skipped. Called from the application lifespan.
+Composes Phase 3 base tools, Phase 4 filesystem and document tools,
+Phase 5 browser tools, and Phase 6 integration tools. Idempotent — a
+tool already in the registry is skipped. Called from the application
+lifespan.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 from ..browser import register_browser_tools
 from ..documents import register_document_tools
 from ..filesystem import register_filesystem_tools
+from ..integrations import register_integration_tools
 from ..registry import ToolRegistry
 from .filesystem import (
     FileMetadataTool,
@@ -33,7 +35,9 @@ _INITIAL_TOOLS = (
 )
 
 
-def register_initial_tools(registry: ToolRegistry) -> int:
+def register_initial_tools(
+    registry: ToolRegistry, *, integrations_enabled: bool = True
+) -> int:
     count = 0
     for tool_cls in _INITIAL_TOOLS:
         if tool_cls.id in registry:
@@ -43,6 +47,8 @@ def register_initial_tools(registry: ToolRegistry) -> int:
     count += register_filesystem_tools(registry)
     count += register_document_tools(registry)
     count += register_browser_tools(registry)
+    if integrations_enabled:
+        count += register_integration_tools(registry)
     return count
 
 

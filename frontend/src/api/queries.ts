@@ -7,6 +7,8 @@ import type {
   ClickRequest,
   FillRequest,
   IndexStartRequest,
+  IntegrationProviderName,
+  IntegrationSearchRequest,
   ModelPreferences,
   NavigateRequest,
   PressKeyRequest,
@@ -416,14 +418,12 @@ export function useCancelIndexing() {
   });
 }
 
-// --- browser (Phase 5) -------------------------------------------------
+// --- browser ----------------------------------------------------------
 
 export function useBrowserAvailability() {
   return useQuery({
     queryKey: ["browserAvailability"],
     queryFn: () => apiClient.browserAvailability(),
-    // Probe is expensive on first call (headless Chromium launch) but
-    // cached server-side; 60s refresh is enough for the UI.
     refetchInterval: 60_000,
     staleTime: 30_000,
   });
@@ -594,5 +594,119 @@ export function useOpenBrowserDownload() {
   return useMutation({
     mutationFn: (downloadId: string) => apiClient.openBrowserDownload(downloadId),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["browserDownloads"] }),
+  });
+}
+
+// --- integrations ----------------------------------------------------
+
+export function useIntegrationProviders() {
+  return useQuery({
+    queryKey: ["integrationProviders"],
+    queryFn: () => apiClient.listIntegrationProviders(),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+export function useIntegrationAccounts() {
+  return useQuery({
+    queryKey: ["integrationAccounts"],
+    queryFn: () => apiClient.listIntegrationAccounts(),
+    refetchInterval: 15_000,
+  });
+}
+
+export function useCredentialsBackend() {
+  return useQuery({
+    queryKey: ["credentialsBackend"],
+    queryFn: () => apiClient.credentialsBackend(),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+export function useIntegrationOAuthStart() {
+  return useMutation({
+    mutationFn: (provider: IntegrationProviderName) =>
+      apiClient.integrationOAuthStart(provider),
+  });
+}
+
+export function useDisconnectIntegrationAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: number) => apiClient.disconnectIntegrationAccount(accountId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["integrationAccounts"] });
+      qc.invalidateQueries({ queryKey: ["integrationProviders"] });
+    },
+  });
+}
+
+export function useRefreshIntegrationAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: number) => apiClient.refreshIntegrationAccount(accountId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["integrationAccounts"] }),
+  });
+}
+
+export function useIntegrationSearch() {
+  return useMutation({
+    mutationFn: (payload: IntegrationSearchRequest) => apiClient.searchIntegration(payload),
+  });
+}
+
+export function useIntegrationFetchItem() {
+  return useMutation({
+    mutationFn: (args: {
+      provider: IntegrationProviderName;
+      itemId: string;
+      accountId?: number | null;
+      maxBodyChars?: number;
+    }) =>
+      apiClient.fetchIntegrationItem(
+        args.provider, args.itemId, args.accountId, args.maxBodyChars,
+      ),
+  });
+}
+
+export function useIntegrationAttachments() {
+  return useMutation({
+    mutationFn: (args: {
+      provider: IntegrationProviderName;
+      itemId: string;
+      accountId?: number | null;
+    }) =>
+      apiClient.listIntegrationAttachments(args.provider, args.itemId, args.accountId),
+  });
+}
+
+export function useDownloadIntegrationAttachment() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (args: {
+      provider: IntegrationProviderName;
+      accountId: number;
+      itemId: string;
+      attachmentId: string;
+    }) =>
+      apiClient.downloadIntegrationAttachment(
+        args.provider, args.accountId, args.itemId, args.attachmentId,
+      ),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["knowledgeSummary"] });
+    },
+  });
+}
+
+export function useIntegrationOpenUrl() {
+  return useMutation({
+    mutationFn: (args: {
+      provider: IntegrationProviderName;
+      itemId: string;
+      accountId?: number | null;
+    }) =>
+      apiClient.integrationOpenUrl(args.provider, args.itemId, args.accountId),
   });
 }

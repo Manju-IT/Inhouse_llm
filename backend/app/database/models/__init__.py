@@ -12,6 +12,8 @@ from .execution_step import ExecutionStep
 from .file_chunk import FileChunk
 from .index_run import IndexRun
 from .indexed_file import IndexedFile
+from .integration_account import IntegrationAccount
+from .integration_oauth_state import IntegrationOAuthState
 from .message import Message
 from .model_metadata import DiscoveredModel
 from .model_preference import ModelPreference
@@ -37,6 +39,8 @@ __all__ = [
     "FileChunk",
     "IndexRun",
     "IndexedFile",
+    "IntegrationAccount",
+    "IntegrationOAuthState",
     "Message",
     "ModelPreference",
     "PermissionPolicy",

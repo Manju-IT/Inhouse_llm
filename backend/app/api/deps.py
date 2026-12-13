@@ -11,6 +11,8 @@ from ..agent.events import EventBus
 from ..browser.manager import BrowserSessionManager
 from ..config import Settings
 from ..indexing.service import IndexService
+from ..integrations.attachments import AttachmentService
+from ..integrations.registry import IntegrationRegistry
 from ..llm.manager import LLMManager
 from ..search.providers.registry import ProviderRegistry
 from ..search.service import SearchService
@@ -136,3 +138,23 @@ def get_browser_manager(request: Request) -> BrowserSessionManager:
             detail="Browser manager is not initialized.",
         )
     return manager
+
+
+def get_integration_registry(request: Request) -> IntegrationRegistry:
+    registry = getattr(request.app.state, "integration_registry", None)
+    if registry is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Integration registry is not initialized.",
+        )
+    return registry
+
+
+def get_attachment_service(request: Request) -> AttachmentService:
+    service = getattr(request.app.state, "attachment_service", None)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Attachment service is not initialized.",
+        )
+    return service

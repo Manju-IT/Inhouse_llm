@@ -1,5 +1,6 @@
 import type {
   ActionResult,
+  AccountList,
   AgentStatus,
   Approval,
   ApprovalList,
@@ -16,11 +17,14 @@ import type {
   ChatResponse,
   ClickRequest,
   CompareResult,
+  ConnectionInstructions,
   Conversation,
   ConversationList,
+  CredentialBackendStatus,
   DirectoryListing,
   DocumentRead,
   DownloadList,
+  DownloadResult,
   DriveInfo,
   ExecutionStepDetailList,
   FillRequest,
@@ -31,6 +35,12 @@ import type {
   IndexStartRequest,
   IndexSummary,
   InfoResponse,
+  IntegrationAccount,
+  IntegrationAttachmentList,
+  IntegrationProviderList,
+  IntegrationProviderName,
+  IntegrationSearchRequest,
+  IntegrationSearchResults,
   KnowledgeStatus,
   Message,
   MessageList,
@@ -67,6 +77,7 @@ import type {
   ToolSummary,
   UserFolder,
   UserSettings,
+  OAuthStartResponse,
 } from "./types";
 
 const API_BASE_URL = (
@@ -525,7 +536,7 @@ export const apiClient = {
     return fetchJson("/api/v1/knowledge/index/cancel", { method: "POST" }, true);
   },
 
-  // --- browser (Phase 5) -----------------------------------------------
+  // --- browser ---------------------------------------------------------
   browserAvailability(): Promise<BrowserAvailability> {
     return fetchJson("/api/v1/browser/availability");
   },
@@ -635,18 +646,6 @@ export const apiClient = {
       true,
     );
   },
-  browserExtractLinks(tabId: string): Promise<Record<string, unknown>> {
-    return fetchJson(
-      "/api/v1/browser/links",
-      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
-    );
-  },
-  browserExtractTables(tabId: string): Promise<Record<string, unknown>> {
-    return fetchJson(
-      "/api/v1/browser/tables",
-      { method: "POST", body: JSON.stringify({ tab_id: tabId }) },
-    );
-  },
   browserScreenshot(tabId: string, fullPage = false): Promise<ScreenshotResponse> {
     return fetchJson(
       "/api/v1/browser/screenshot",
@@ -664,4 +663,104 @@ export const apiClient = {
       true,
     );
   },
-};  
+
+  // --- integrations ----------------------------------------------------
+  listIntegrationProviders(): Promise<IntegrationProviderList> {
+    return fetchJson("/api/v1/integrations/providers");
+  },
+  listIntegrationAccounts(): Promise<AccountList> {
+    return fetchJson("/api/v1/integrations/accounts");
+  },
+  credentialsBackend(): Promise<CredentialBackendStatus> {
+    return fetchJson("/api/v1/integrations/credentials-backend");
+  },
+  integrationOAuthStart(provider: IntegrationProviderName): Promise<OAuthStartResponse> {
+    return fetchJson(
+      `/api/v1/integrations/oauth/start/${encodeURIComponent(provider)}`,
+      { method: "POST" },
+      true,
+    );
+  },
+  disconnectIntegrationAccount(accountId: number): Promise<void> {
+    return fetchJson(
+      `/api/v1/integrations/accounts/${accountId}`,
+      { method: "DELETE" },
+      true,
+    );
+  },
+  refreshIntegrationAccount(accountId: number): Promise<IntegrationAccount> {
+    return fetchJson(
+      `/api/v1/integrations/accounts/${accountId}/refresh`,
+      { method: "POST" },
+      true,
+    );
+  },
+  searchIntegration(payload: IntegrationSearchRequest): Promise<IntegrationSearchResults> {
+    return fetchJson(
+      "/api/v1/integrations/search",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  fetchIntegrationItem(
+    provider: IntegrationProviderName,
+    itemId: string,
+    accountId?: number | null,
+    maxBodyChars?: number,
+  ): Promise<IntegrationHit> {
+    return fetchJson(
+      "/api/v1/integrations/fetch",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          provider,
+          item_id: itemId,
+          account_id: accountId ?? null,
+          max_body_chars: maxBodyChars ?? 20000,
+        }),
+      },
+    );
+  },
+  listIntegrationAttachments(
+    provider: IntegrationProviderName,
+    itemId: string,
+    accountId?: number | null,
+  ): Promise<IntegrationAttachmentList> {
+    return fetchJson(
+      "/api/v1/integrations/attachments/list",
+      {
+        method: "POST",
+        body: JSON.stringify({ provider, item_id: itemId, account_id: accountId ?? null }),
+      },
+    );
+  },
+  downloadIntegrationAttachment(
+    provider: IntegrationProviderName,
+    accountId: number,
+    itemId: string,
+    attachmentId: string,
+  ): Promise<DownloadResult> {
+    return fetchJson(
+      "/api/v1/integrations/attachments/download",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          provider, account_id: accountId, item_id: itemId, attachment_id: attachmentId,
+        }),
+      },
+      true,
+    );
+  },
+  integrationOpenUrl(
+    provider: IntegrationProviderName,
+    itemId: string,
+    accountId?: number | null,
+  ): Promise<{ provider: IntegrationProviderName; item_id: string; url: string }> {
+    return fetchJson(
+      "/api/v1/integrations/open-url",
+      {
+        method: "POST",
+        body: JSON.stringify({ provider, item_id: itemId, account_id: accountId ?? null }),
+      },
+    );
+  },
+};

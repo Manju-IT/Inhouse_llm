@@ -1,18 +1,18 @@
 """FastAPI application factory and lifespan management for PersonalOS AI.
 
-Startup order:
+Startup order (Phase 6):
 
-1. settings, directories, logging, session token
-2. engine + migrations
+1. settings, dirs, logging, session token
+2. engine + migrations (0001 … 0007)
 3. LLM manager + concurrency override
-4. tool registry (Phase 3 + 4 + 5)
+4. tool registry (Phase 3 + 4 + 5 + 6, gated on ``integrations_enabled``)
 5. Phase 4 singletons (extractor registry, provider registry, search,
    document, index service)
 6. Phase 5 browser manager (probes availability lazily)
-7. event bus + agent orchestrator (all services threaded, including
-   browser_manager)
-8. background task runner (agent)
-9. index worker + filesystem watcher
+7. Phase 6 integration registry + attachment service
+8. event bus + agent orchestrator (all services threaded)
+9. background task runner (agent)
+10. index worker + filesystem watcher
 
 Shutdown stops in reverse order. Each step is individually guarded.
 """
@@ -42,6 +42,8 @@ from .documents.registry import default_registry as extractor_registry
 from .errors import register_exception_handlers
 from .indexing.service import IndexService
 from .indexing.watcher import FilesystemWatcher
+from .integrations.attachments import build_attachment_service
+from .integrations.registry import build_registry as build_integration_registry
 from .llm.manager import LLMManager
 from .logging_config import configure_logging, request_id_var
 from .search.providers.registry import ProviderRegistry
@@ -111,10 +113,17 @@ def _register_lifespan(app: FastAPI) -> None:
             logger.exception("llm.startup_config_failed")
 
         try:
-            registered = register_initial_tools(tool_registry)
+            registered = register_initial_tools(
+                tool_registry,
+                integrations_enabled=settings.integrations_enabled,
+            )
             logger.info(
                 "tools.registration_complete",
-                extra={"registered_now": registered, "total": len(tool_registry)},
+                extra={
+                    "registered_now": registered,
+                    "total": len(tool_registry),
+                    "integrations_enabled": settings.integrations_enabled,
+                },
             )
         except Exception:
             logger.exception("tools.registration_failed")
@@ -146,8 +155,6 @@ def _register_lifespan(app: FastAPI) -> None:
         _app.state.document_service = document_service
         _app.state.index_service = index_service
 
-        # Phase 5: browser manager. start() reconciles orphan rows only;
-        # the browser is launched lazily via the API / launch tool.
         browser_manager = BrowserSessionManager(
             session_factory=session_factory, settings=settings
         )
@@ -156,6 +163,32 @@ def _register_lifespan(app: FastAPI) -> None:
             await browser_manager.start()
         except Exception:
             logger.exception("browser.start_failed")
+
+        # Phase 6: integration registry + attachment service.
+        integration_registry = build_integration_registry(
+            settings,
+            session_factory=session_factory,
+            browser_manager=browser_manager,
+        )
+        _app.state.integration_registry = integration_registry
+        try:
+            registered_providers = integration_registry.list_names()
+            logger.info(
+                "integrations.registry_ready",
+                extra={
+                    "providers": registered_providers,
+                    "count": len(registered_providers),
+                },
+            )
+        except Exception:
+            logger.exception("integrations.registry_inspect_failed")
+
+        attachment_service = build_attachment_service(
+            settings=settings,
+            extractor_registry=extractor_registry,
+            integration_registry=integration_registry,
+        )
+        _app.state.attachment_service = attachment_service
 
         event_bus = EventBus()
         _app.state.event_bus = event_bus
@@ -170,6 +203,8 @@ def _register_lifespan(app: FastAPI) -> None:
             search_service=search_service,
             document_service=document_service,
             browser_manager=browser_manager,
+            integration_registry=integration_registry,
+            attachment_service=attachment_service,
         )
         _app.state.agent_orchestrator = orchestrator
 
@@ -278,14 +313,22 @@ def _register_origin_guard(app: FastAPI, settings: Settings) -> None:
 
     @app.middleware("http")
     async def _origin_guard(request: Request, call_next):
-        if request.method in state_changing_methods:
+        # OAuth callback is exempt: the browser is arriving from
+        # Google/Microsoft and will carry their origin (or no Origin
+        # header at all for a top-level navigation). The state token is
+        # the CSRF defense for this specific route.
+        path = request.url.path
+        is_oauth_callback = path.startswith(
+            "/api/v1/integrations/oauth/callback/"
+        )
+        if not is_oauth_callback and request.method in state_changing_methods:
             origin = request.headers.get("origin")
             if origin:
                 normalized = origin.strip().rstrip("/").lower()
                 if normalized not in allowed:
                     logger.warning(
                         "security.origin.rejected",
-                        extra={"origin": origin, "path": request.url.path},
+                        extra={"origin": origin, "path": path},
                     )
                     return JSONResponse(
                         status_code=403,

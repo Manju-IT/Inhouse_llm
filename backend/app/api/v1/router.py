@@ -17,8 +17,10 @@ from . import (
     health,
     inference,
     info,
+    integrations,
     knowledge,
     models,
+    oauth_callback,
     search,
     session,
     settings,
@@ -45,3 +47,5 @@ api_router.include_router(search.router, tags=["search"])
 api_router.include_router(knowledge.router, tags=["knowledge"])
 api_router.include_router(documents.router, tags=["documents"])
 api_router.include_router(browser.router, tags=["browser"])
+api_router.include_router(integrations.router, tags=["integrations"])
+api_router.include_router(oauth_callback.router, tags=["oauth-callback"])

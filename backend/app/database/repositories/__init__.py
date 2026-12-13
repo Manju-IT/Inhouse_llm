@@ -10,6 +10,10 @@ from .conversation import ConversationRepository
 from .file_chunk import FileChunkRepository
 from .index_run import IndexRunRepository
 from .indexed_file import IndexedFileRepository
+from .integration import (
+    IntegrationAccountRepository,
+    OAuthStateRepository,
+)
 from .model import ModelRepository
 from .recovery import RecoveryRepository
 from .search_root import SearchRootRepository
@@ -27,7 +31,9 @@ __all__ = [
     "FileChunkRepository",
     "IndexRunRepository",
     "IndexedFileRepository",
+    "IntegrationAccountRepository",
     "ModelRepository",
+    "OAuthStateRepository",
     "RecoveryRepository",
     "SearchRootRepository",
     "SettingsRepository",
