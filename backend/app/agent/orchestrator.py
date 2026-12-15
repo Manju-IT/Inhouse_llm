@@ -1,7 +1,7 @@
 """Top-level orchestrator.
 
-Phase 6 adds ``integration_registry`` and ``attachment_service`` so
-integration tools can reach them through ``ToolServices``.
+Phase 7 adds ``desktop_manager`` so desktop tools can reach it through
+``ToolServices``.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from .service import AgentPersistenceService
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..browser.manager import BrowserSessionManager
+    from ..desktop.manager import DesktopManager
     from ..documents.registry import ExtractorRegistry
     from ..integrations.attachments import AttachmentService
     from ..integrations.registry import IntegrationRegistry
@@ -62,6 +63,7 @@ class AgentOrchestrator:
         browser_manager: "BrowserSessionManager | None" = None,
         integration_registry: "IntegrationRegistry | None" = None,
         attachment_service: "AttachmentService | None" = None,
+        desktop_manager: "DesktopManager | None" = None,
     ) -> None:
         self.session_factory = session_factory
         self.settings = settings
@@ -74,6 +76,7 @@ class AgentOrchestrator:
         self.browser_manager = browser_manager
         self.integration_registry = integration_registry
         self.attachment_service = attachment_service
+        self.desktop_manager = desktop_manager
 
     def _services(self) -> ToolServices:
         return ToolServices(
@@ -83,6 +86,7 @@ class AgentOrchestrator:
             browser_manager=self.browser_manager,
             integration_registry=self.integration_registry,
             attachment_service=self.attachment_service,
+            desktop_manager=self.desktop_manager,
         )
 
     async def run(self, task_id: int) -> None:
@@ -98,10 +102,6 @@ class AgentOrchestrator:
                 TaskStatus.CANCELLED.value,
                 TaskStatus.INTERRUPTED.value,
             ):
-                logger.info(
-                    "orchestrator.task_already_terminal",
-                    extra={"task_id": task_id, "status": task.status},
-                )
                 return
             if task.cancel_requested:
                 await AgentPersistenceService(session).finalize_task(

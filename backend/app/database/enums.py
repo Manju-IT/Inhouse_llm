@@ -218,8 +218,6 @@ class SearchMode(str, Enum):
 
 
 class IntegrationProvider(str, Enum):
-    """Concrete providers that Phase 6 implements or falls back from."""
-
     GMAIL = "gmail"
     OUTLOOK = "outlook"
     GDRIVE = "gdrive"
@@ -261,3 +259,74 @@ class IntegrationItemType(str, Enum):
     EMAIL = "email"
     FILE = "file"
     EVENT = "event"
+
+
+# --- Phase 7 -----------------------------------------------------------
+
+
+class DesktopWindowState(str, Enum):
+    NORMAL = "normal"
+    MINIMIZED = "minimized"
+    MAXIMIZED = "maximized"
+    HIDDEN = "hidden"
+    UNKNOWN = "unknown"
+
+
+class DesktopControlRole(str, Enum):
+    """Normalized role for a UI Automation control.
+
+    Derived from ``UIA_ControlTypeId`` by :mod:`app.desktop.uia`. The
+    mapping is intentionally coarse — the agent needs enough to decide
+    which interaction is possible, not a full UIA taxonomy.
+    """
+
+    BUTTON = "button"
+    EDIT = "edit"
+    COMBOBOX = "combobox"
+    CHECKBOX = "checkbox"
+    RADIO = "radio"
+    MENUITEM = "menuitem"
+    MENU = "menu"
+    TAB = "tab"
+    TABITEM = "tabitem"
+    TREE = "tree"
+    TREEITEM = "treeitem"
+    LIST = "list"
+    LISTITEM = "listitem"
+    TEXT = "text"
+    DOCUMENT = "document"
+    WINDOW = "window"
+    PANE = "pane"
+    TOOLBAR = "toolbar"
+    STATUSBAR = "statusbar"
+    OTHER = "other"
+
+
+class DesktopAppSource(str, Enum):
+    START_MENU = "start_menu"
+    REGISTRY = "registry"
+    RUNNING_PROCESS = "running_process"
+    ALIAS = "alias"
+
+
+class DesktopInteractionKind(str, Enum):
+    CLICK = "click"
+    INVOKE = "invoke"
+    SET_TEXT = "set_text"
+    SELECT_ITEM = "select_item"
+    EXPAND = "expand"
+    COLLAPSE = "collapse"
+    SCROLL = "scroll"
+    SEND_KEYS = "send_keys"
+    TYPE_TEXT = "type_text"
+
+
+class DesktopActionOutcome(str, Enum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    STALE = "stale"
+    NOT_FOREGROUND = "not_foreground"
+    PROTECTED = "protected"
+    STOPPED = "stopped"
+    TIMEOUT = "timeout"
+    CANCELLED = "cancelled"

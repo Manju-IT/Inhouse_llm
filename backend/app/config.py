@@ -1,8 +1,7 @@
 """Central configuration for PersonalOS AI.
 
-Phase 6 adds an ``integrations_*`` block. OAuth client IDs and secrets
-are supplied by the user via environment variables. No client IDs or
-secrets are hardcoded.
+Phase 7 adds a ``desktop_*`` settings block. Everything else is
+unchanged from Phase 6.
 """
 
 from __future__ import annotations
@@ -34,6 +33,21 @@ def _default_approved_roots() -> list[Path]:
             except OSError:
                 continue
     return result
+
+
+def _default_protected_windows() -> list[str]:
+    """Window titles that must never be automated.
+
+    These are always protected regardless of user config. The user can
+    add more via ``PERSONALOS_DESKTOP_PROTECTED_WINDOW_TITLES`` but
+    cannot remove these.
+    """
+    return [
+        "User Account Control",
+        "Windows Security",
+        "Security and Maintenance",
+        "TrustedInstaller",
+    ]
 
 
 class Settings(BaseSettings):
@@ -97,7 +111,7 @@ class Settings(BaseSettings):
     enable_voice: bool = False
     enable_semantic_search: bool = False
 
-    # --- Phase 4: indexing ---------------------------------------------
+    # --- Phase 4 -------------------------------------------------------
     indexing_enabled: bool = True
     watch_enabled: bool = True
     index_max_file_size_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
@@ -123,7 +137,7 @@ class Settings(BaseSettings):
     semantic_top_k: int = Field(default=30, ge=1, le=500)
     fusion_alpha: float = Field(default=0.6, ge=0.0, le=1.0)
 
-    # --- Phase 5: browser automation -----------------------------------
+    # --- Phase 5 -------------------------------------------------------
     browser_channel: str | None = None
     browser_headless: bool = False
     browser_navigation_timeout_seconds: float = Field(default=30.0, gt=0.0)
@@ -134,35 +148,44 @@ class Settings(BaseSettings):
     browser_user_agent_suffix: str = "PersonalOS-AI/0.1"
     browser_allowed_download_extensions: list[str] | None = None
 
-    # --- Phase 6: integrations -----------------------------------------
+    # --- Phase 6 -------------------------------------------------------
     integrations_enabled: bool = True
-
     google_oauth_client_id: str | None = None
     google_oauth_client_secret: str | None = None
-
     microsoft_oauth_client_id: str | None = None
     microsoft_oauth_client_secret: str | None = None
     microsoft_oauth_tenant: str = "common"
-
     oauth_callback_host: str = "127.0.0.1"
     oauth_callback_port: int = Field(default=8765, ge=1, le=65535)
     oauth_callback_path_prefix: str = "/api/v1/integrations/oauth/callback"
     oauth_state_ttl_seconds: int = Field(default=600, ge=30, le=3600)
-
     keyring_service_prefix: str = "personalos-ai"
-
     attachment_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
     attachment_allowed_extensions: list[str] | None = None
-
     email_default_limit: int = Field(default=25, ge=1, le=100)
     email_max_limit: int = Field(default=200, ge=1, le=500)
     email_body_max_chars: int = Field(default=200_000, ge=1000)
-
     drive_default_limit: int = Field(default=25, ge=1, le=100)
     drive_max_limit: int = Field(default=200, ge=1, le=500)
     drive_export_max_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
-
     calendar_default_limit: int = Field(default=50, ge=1, le=200)
+
+    # --- Phase 7: desktop ---------------------------------------------
+    desktop_approval_timeout_seconds: int = Field(default=900, ge=30, le=7200)
+    desktop_action_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    desktop_max_uia_elements: int = Field(default=800, ge=20, le=5000)
+    desktop_window_search_max: int = Field(default=500, ge=10, le=5000)
+    desktop_screenshot_max_bytes: int = Field(
+        default=20 * 1024 * 1024, ge=1024
+    )
+    desktop_foreground_required: bool = True
+    desktop_emergency_stop_duration_seconds: float = Field(
+        default=30.0, gt=0.0, le=3600.0
+    )
+    desktop_allowed_executables: list[str] | None = None
+    desktop_protected_window_titles: list[str] = Field(
+        default_factory=_default_protected_windows
+    )
 
     # --- Validators ----------------------------------------------------
     @field_validator("approved_roots", mode="after")
@@ -227,7 +250,6 @@ class Settings(BaseSettings):
         normalized = value.strip().lower()
         if normalized in {"common", "organizations", "consumers"}:
             return normalized
-        # Specific tenant id — pass through as-is (GUIDs).
         return value.strip()
 
     @field_validator("oauth_callback_path_prefix", mode="after")
@@ -237,6 +259,37 @@ class Settings(BaseSettings):
         if not normalized.startswith("/"):
             normalized = "/" + normalized
         return normalized.rstrip("/")
+
+    @field_validator("desktop_allowed_executables", mode="after")
+    @classmethod
+    def _normalize_allowed_executables(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        if value is None:
+            return None
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            try:
+                path = Path(item).expanduser().resolve()
+            except OSError:
+                continue
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(str(path))
+        return result or None
+
+    @field_validator("desktop_protected_window_titles", mode="after")
+    @classmethod
+    def _merge_protected_windows(cls, value: list[str]) -> list[str]:
+        mandatory = _default_protected_windows()
+        combined = list(value)
+        for title in mandatory:
+            if not any(t.lower() == title.lower() for t in combined):
+                combined.append(title)
+        return combined
 
     # --- Derived paths -------------------------------------------------
     @property

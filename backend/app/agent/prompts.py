@@ -1,7 +1,7 @@
 """Prompt templates for the planner.
 
-Phase 6 adds an integration block, gated on whether integration tools
-appear in the catalog.
+Phase 7 adds a desktop block, gated on whether desktop tools appear in
+the catalog.
 """
 
 from __future__ import annotations
@@ -80,36 +80,29 @@ Safety:
 _BROWSER_BLOCK = """\
 Browser automation (only available if browser tools appear in the catalog):
 
-The browser subsystem uses a persistent, application-owned profile — not
-the user's everyday Chrome/Edge profile. Assume no site is logged in
-unless the user says so. If a page requires login, plan a single step
-that asks the user to log in, then stop.
+The browser subsystem uses a persistent, application-owned profile. Assume
+no site is logged in unless the user says so. If a page requires login,
+plan a single step that asks the user to log in, then stop.
 
 Two ways to open a URL exist and they are NOT interchangeable:
-
-- ``browser.open_url`` opens the URL in the user's **system** browser.
-  Use it when the user only wants to see the page. The agent cannot
-  interact with that browser afterwards.
-
+- ``browser.open_url`` opens the URL in the user's system browser. The
+  agent cannot interact with that browser afterwards.
 - ``browser.launch`` starts the automation session; ``browser.navigate``
   loads a URL inside it. Use these when the agent will actually click,
   type, or read the page.
 
 Browser interaction cycle (mandatory):
-
 1. ``browser.launch`` (once per task if the agent needs a session).
 2. ``browser.observe`` returns a ``PageObservation`` with an
-   ``observation_id`` and a list of interactive elements.
+   ``observation_id`` and interactive elements.
 3. Actions address an element by ``(observation_id, element_index)``.
-   They **invalidate** that observation and return a fresh
-   ``PageObservation`` — use the new id for the next action.
+   They invalidate that observation and return a fresh observation —
+   use the new id for the next action.
 4. Re-observe after every interaction. Do not act on an element from a
-   stale observation; the tool will reject it.
+   stale observation.
 
-Never solve CAPTCHAs or MFA. Ask the user to do it in the visible
-browser, then re-observe.
-
-Only http and https URLs are permitted.
+Never solve CAPTCHAs or MFA. Ask the user to do it in the visible browser,
+then re-observe. Only http and https URLs are permitted.
 """
 
 
@@ -117,48 +110,99 @@ _INTEGRATIONS_BLOCK = """\
 Email, Drive, and Calendar integrations (only available if integration
 tools appear in the catalog):
 
-These tools access the user's connected accounts through authorized
-APIs. If the required account is not connected, the tool returns
+These tools access the user's connected accounts through authorized APIs.
+If the required account is not connected, the tool returns
 ``needs_reauth`` or ``no_connected_account`` — tell the user to open the
 Integrations page rather than retrying.
 
-- **Gmail** — ``integrations.gmail_search`` searches the mailbox.
-  ``integrations.gmail_read_message`` fetches one message.
-  ``integrations.gmail_read_thread`` fetches a conversation.
-  ``integrations.gmail_list_attachments`` /
-  ``integrations.gmail_retrieve_attachment`` work with attachments.
-  ``integrations.gmail_retrieve_attachment`` downloads the file and
-  extracts its text; the local path and the parent email subject are in
-  the result.
+Gmail (``integrations.gmail_*``) and Outlook (``integrations.outlook_*``)
+share the same tool set: search, read a message, read a thread (Gmail
+only), list attachments, retrieve an attachment (which extracts the
+file's text and returns provenance). ``integrations.gdrive_search`` and
+``integrations.gdrive_metadata`` work with Drive. ``integrations.
+calendar_search`` handles Google Calendar or Outlook Calendar via the
+``provider`` field. ``integrations.open_original`` returns a URL — it
+does not open anything.
 
-- **Outlook** — the same set, prefixed with ``integrations.outlook_``.
+Attachments vs. reading: retrieving an attachment is a local write
+(approval may be required); reading a message is read-only.
 
-- **Google Drive** — ``integrations.gdrive_search`` finds files;
-  ``integrations.gdrive_metadata`` returns file metadata (name, mime,
-  size, owners, web link). Google-native files (Docs, Sheets, Slides)
-  are flagged with ``is_google_native``; retrieving them exports them to
-  Office formats automatically.
+Browser fallback is second-class: a result with
+``retrieval_status="browser"`` has best-effort sender/date/snippet — use
+``*_read_message`` for structured details, or ``open_original`` for the
+link.
+"""
 
-- **Calendar** — ``integrations.calendar_search`` returns events from
-  Google or Outlook calendars. Use ``provider="google_calendar"`` or
-  ``provider="outlook_calendar"``. Time ranges are UTC.
 
-- **Open original** — ``integrations.open_original`` returns a URL the
-  user can open to see the original item. The tool does not open the
-  URL; combine with ``browser.open_url`` if the user wants it opened.
+_DESKTOP_BLOCK = """\
+Windows desktop automation (only available if desktop tools appear in the
+catalog):
 
-Two principles:
+The desktop subsystem interacts with running Windows applications through
+UI Automation (UIA). Prefer UIA-based actions over the PyAutoGUI
+fallback.
 
-1. **Attachments vs. content.** Retrieving an attachment is a local
-   write (approval may be required). Reading a message body is
-   read-only. Prefer read-only tools unless the user needs the file.
-2. **Browser fallback is second-class.** Gmail and Outlook have API
-   and browser modes; the provider picks the best one automatically.
-   Prefer the API result when both are available. If a result has
-   ``retrieval_status="browser"``, it means the fields (sender, date,
-   snippet) are best-effort and only the subject/title is reliable.
-   Use ``integrations.open_original`` or a ``gmail_read_message`` /
-   ``outlook_read_message`` fetch to obtain structured details.
+Safety rules that constrain what the plan can do:
+- **Foreground requirement.** ``desktop.click_control`` and
+  ``desktop.send_keys`` require the target window to be the current
+  foreground window. If the action fails with ``not_foreground``, the
+  plan must include a ``desktop.activate_window`` step first, or ask the
+  user to bring the window to the front.
+- **Protected windows.** UAC and Windows Security windows cannot be
+  automated — the tools return ``protected_window``. Ask the user to
+  handle these manually.
+- **Emergency stop.** If a call fails with ``emergency_stop``, the user
+  has activated a temporary block on desktop actions. Do not retry; tell
+  the user to wait or lift the block.
+
+Discovery and launch:
+- ``desktop.list_installed_apps`` returns app_ids from the Start Menu and
+  registry. ``desktop.launch_app(app_id=...)`` launches by app_id.
+- ``desktop.open_path(path=...)`` opens a file or folder from an approved
+  filesystem root (same rules as the filesystem tools).
+- ``desktop.list_windows`` lists visible top-level windows. Each window
+  has a ``handle`` used by every other desktop tool.
+- ``desktop.get_active_window`` returns the currently focused window.
+
+Observe-act pattern (mandatory):
+1. ``desktop.observe_window(window_handle=...)`` returns an
+   ``observation_id`` and a list of controls with ``index``, ``role``,
+   ``name``, ``supported_patterns``, etc.
+2. Actions (``desktop.click_control``, ``desktop.invoke_control``,
+   ``desktop.set_text``, ``desktop.select_item``,
+   ``desktop.expand_control``, ``desktop.collapse_control``,
+   ``desktop.scroll_control``) address a control by
+   ``(observation_id, control_index)``. They invalidate the observation
+   and (on success) return a fresh ``WindowObservation`` in the result.
+3. ``desktop.read_text`` is read-only — it does not invalidate the
+   observation.
+4. If an action returns ``stale_control``, the UI has changed since the
+   observation. Replan with a fresh ``observe_window`` step.
+
+Control selection:
+- ``desktop.observe_window`` returns the full tree (bounded to
+  ``PERSONALOS_DESKTOP_MAX_UIA_ELEMENTS``). For a large tree, use
+  ``desktop.find_controls(window_handle=..., role=..., name_contains=...)``
+  to filter. The returned ``observation_id`` supersedes the previous one.
+- Prefer controls with ``supported_patterns`` containing the pattern you
+  need: ``invoke`` for ``invoke_control``, ``value`` for ``set_text`` /
+  ``read_text``, ``selection_item`` for ``select_item``,
+  ``expand_collapse`` for expand/collapse, ``scroll`` for scroll.
+- ``desktop.click_control`` uses real mouse input and requires the
+  window to be foreground. Prefer ``desktop.invoke_control`` when the
+  control supports the Invoke pattern — it does not need foreground.
+
+Fallback:
+- ``desktop.mouse_click(window_handle, x, y)`` and
+  ``desktop.type_text(window_handle, text)`` are PyAutoGUI-based. Use
+  them only when the target exposes no UIA pattern. Both require the
+  window to be in the foreground and the coordinates to be inside the
+  window's frame.
+
+Never propose ``desktop.close_window`` on the agent's own task
+confirmation dialogs. Closing a window may lose unsaved work — prefer
+``desktop.activate_window`` + ``desktop.send_keys(keys="^s")`` to save
+first.
 """
 
 
@@ -214,6 +258,8 @@ def build_planner_system_prompt(registry: ToolRegistry) -> str:
         parts.append(_BROWSER_BLOCK)
     if _has_category(registry, "integrations"):
         parts.append(_INTEGRATIONS_BLOCK)
+    if _has_category(registry, "desktop"):
+        parts.append(_DESKTOP_BLOCK)
     parts.append(
         "Available tools (this is the complete catalog; no others exist):\n"
         f"{catalog}\n"

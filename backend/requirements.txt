@@ -25,18 +25,18 @@ watchdog>=4.0.0,<6
 playwright>=1.48.0,<2
 
 # --- Phase 6: integrations -------------------------------------------
-# Credentials are stored in the OS-native secret store. On Windows this
-# is Credential Manager. No plaintext tokens are written to disk or to
-# the SQLite database.
 keyring>=25.5.0,<26
-
-# Google: OAuth 2.0 + Gmail, Drive, Calendar APIs.
-# google-auth handles token exchange and refresh; the actual API calls
-# use httpx directly (no google-api-python-client dependency).
 google-auth>=2.36.0,<3
 google-auth-oauthlib>=1.2.1,<2
-
-# Microsoft: OAuth 2.0 + Microsoft Graph (Outlook mail + calendar).
-# msal handles the authorization code + PKCE flow and token refresh; the
-# Graph calls use httpx directly (no msgraph-sdk dependency).
 msal>=1.30.0,<2
+
+# --- Phase 7: Windows desktop automation -----------------------------
+# All Windows-only. On non-Windows they are skipped by the marker and
+# the desktop subsystem reports itself unavailable, matching the
+# optional-dependency rule.
+pywinauto>=0.6.9,<1; sys_platform == "win32"
+pyautogui>=0.9.54,<1; sys_platform == "win32"
+mss>=9.0.1,<11; sys_platform == "win32"
+psutil>=5.9.8,<7
+pywin32>=306; sys_platform == "win32"
+pyperclip>=1.8.2,<2

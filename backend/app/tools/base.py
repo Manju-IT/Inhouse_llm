@@ -1,3 +1,4 @@
+
 """Typed tool base class and supporting types.
 
 A tool is a class, not an instance. The registry stores tool classes,
@@ -31,6 +32,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from ..browser.manager import BrowserSessionManager
+    from ..desktop.manager import DesktopManager
     from ..documents.registry import ExtractorRegistry
     from ..integrations.attachments import AttachmentService
     from ..integrations.registry import IntegrationRegistry
@@ -99,12 +101,13 @@ class ToolServices:
     introducing circular imports.
     """
 
-    extractor_registry: ExtractorRegistry | None = None
-    search_service: SearchService | None = None
-    document_service: DocumentService | None = None
-    browser_manager: BrowserSessionManager | None = None
-    integration_registry: IntegrationRegistry | None = None
-    attachment_service: AttachmentService | None = None
+    extractor_registry: "ExtractorRegistry | None" = None
+    search_service: "SearchService | None" = None
+    document_service: "DocumentService | None" = None
+    browser_manager: "BrowserSessionManager | None" = None
+    integration_registry: "IntegrationRegistry | None" = None
+    attachment_service: "AttachmentService | None" = None
+    desktop_manager: "DesktopManager | None" = None
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,8 @@ class ToolContext:
     """
 
     settings: Settings
-    session_factory: async_sessionmaker[AsyncSession]
-    registry: ToolRegistry
+    session_factory: "async_sessionmaker[AsyncSession]"
+    registry: "ToolRegistry"
     services: ToolServices = field(default_factory=ToolServices)
 
 

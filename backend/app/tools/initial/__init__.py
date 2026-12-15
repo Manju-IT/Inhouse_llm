@@ -1,14 +1,15 @@
 """Registration of all built-in tools.
 
 Composes Phase 3 base tools, Phase 4 filesystem and document tools,
-Phase 5 browser tools, and Phase 6 integration tools. Idempotent — a
-tool already in the registry is skipped. Called from the application
-lifespan.
+Phase 5 browser tools, Phase 6 integration tools, and Phase 7 desktop
+tools. Idempotent — a tool already in the registry is skipped. Called
+from the application lifespan.
 """
 
 from __future__ import annotations
 
 from ..browser import register_browser_tools
+from ..desktop import register_desktop_tools
 from ..documents import register_document_tools
 from ..filesystem import register_filesystem_tools
 from ..integrations import register_integration_tools
@@ -36,7 +37,10 @@ _INITIAL_TOOLS = (
 
 
 def register_initial_tools(
-    registry: ToolRegistry, *, integrations_enabled: bool = True
+    registry: ToolRegistry,
+    *,
+    integrations_enabled: bool = True,
+    desktop_enabled: bool = True,
 ) -> int:
     count = 0
     for tool_cls in _INITIAL_TOOLS:
@@ -49,6 +53,8 @@ def register_initial_tools(
     count += register_browser_tools(registry)
     if integrations_enabled:
         count += register_integration_tools(registry)
+    if desktop_enabled:
+        count += register_desktop_tools(registry)
     return count
 
 
