@@ -85,6 +85,10 @@ def _context(
             extractor_registry=getattr(request.app.state, "extractor_registry", None),
             search_service=getattr(request.app.state, "search_service", None),
             document_service=getattr(request.app.state, "document_service", None),
+            browser_manager=getattr(request.app.state, "browser_manager", None),
+            integration_registry=getattr(request.app.state, "integration_registry", None),
+            attachment_service=getattr(request.app.state, "attachment_service", None),
+            desktop_manager=getattr(request.app.state, "desktop_manager", None),
         ),
     )
 

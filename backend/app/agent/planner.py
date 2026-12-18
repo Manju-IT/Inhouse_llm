@@ -23,6 +23,7 @@ from typing import Sequence
 
 from ..database.models import Task
 from ..llm.contracts import ChatMessage, ChatRequest
+from .model_options import planner_think
 from ..llm.errors import ProviderError, StructuredOutputError
 from ..llm.manager import LLMManager
 from ..llm.structured import run_structured
@@ -61,7 +62,8 @@ class Planner:
         model_name: str,
         temperature: float = 0.2,
         context_length: int = 4096,
-        output_limit: int = 2048,
+        output_limit: int = 768,
+        progress=None,
     ) -> None:
         self.manager = manager
         self.registry = registry
@@ -69,6 +71,7 @@ class Planner:
         self.temperature = temperature
         self.context_length = context_length
         self.output_limit = output_limit
+        self.progress = progress
 
     # ------------------------------------------------------------------
     # Public API
@@ -81,7 +84,7 @@ class Planner:
         conversation: list[tuple[str, str]] | None = None,
         extra_context: dict | None = None,
     ) -> AgentPlanDraft:
-        system = build_planner_system_prompt(self.registry)
+        system = build_planner_system_prompt(self.registry, task.instruction)
         user = build_user_prompt(
             instruction=task.instruction,
             conversation=conversation,
@@ -103,7 +106,7 @@ class Planner:
         replan_reason: str,
         remaining_iterations: int,
     ) -> AgentPlanDraft:
-        system = build_planner_system_prompt(self.registry)
+        system = build_planner_system_prompt(self.registry, task.instruction)
         user = build_replan_user_prompt(
             instruction=task.instruction,
             previous_plan_summary=summarize_plan_for_prompt(previous_plan),
@@ -136,11 +139,13 @@ class Planner:
         current_user = user
 
         for attempt in range(1, _MAX_REPAIR_ATTEMPTS + 1):
-            draft = await self._request_once(system=system, user=current_user)
             try:
+                draft = await self._request_once(system=system, user=current_user)
                 self._validate(draft, max_steps=max_steps)
                 return draft
             except PlanValidationError as exc:
+                if exc.details.get("provider_failure"):
+                    raise
                 last_error = exc
                 logger.info(
                     "planner.validation_failed",
@@ -170,14 +175,21 @@ class Planner:
             output_limit=self.output_limit,
             response_mode="json",
             tools=None,
+            think=planner_think(self.model_name),
+            keep_alive="5m",
         )
+
+        async def chat_call(req):
+            if self.progress:
+                return await self.manager.chat(req, queue_timeout=15.0, progress=self.progress)
+            return await self.manager.chat(req)
 
         try:
             parsed, _ = await run_structured(
-                chat_call=self.manager.chat,
+                chat_call=chat_call,
                 base_request=request,
                 schema_cls=AgentPlanDraft,
-                max_repairs=1,
+                max_repairs=0,
             )
         except StructuredOutputError as exc:
             raise PlanValidationError(
@@ -186,8 +198,8 @@ class Planner:
             ) from exc
         except ProviderError as exc:
             raise PlanValidationError(
-                f"The planner could not reach the model: {exc.message}",
-                details={"code": exc.code},
+                f"Local model request failed: {exc.message}",
+                details={"code": exc.code, "provider_failure": True},
             ) from exc
         return parsed
 

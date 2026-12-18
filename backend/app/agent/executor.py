@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
@@ -28,7 +29,7 @@ from ..database.enums import (
     TaskStatus,
     VerificationStatus,
 )
-from ..database.models import AgentPlan, Task
+from ..database.models import AgentPlan, Task, ExecutionStep
 from ..database.repositories import AgentPlanRepository, TaskRepository
 from ..llm.manager import LLMManager
 from ..security.redaction import redact
@@ -39,6 +40,7 @@ from ..tools.base import (
 )
 from ..tools.executor import invoke_tool
 from ..tools.registry import ToolRegistry
+from .adaptive import RATIONALE as ADAPTIVE_RATIONALE
 from .contracts import (
     AgentFinalResult,
     Evidence,
@@ -51,6 +53,7 @@ from .observer import observation_summary, observe
 from .planner import Planner
 from .service import AgentPersistenceService
 from .verifier import verify
+from .recovery import proven_precondition
 
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,7 @@ class _StepResult:
     evidence: list[Evidence] | None
     needs_replan: bool
     replan_reason: str
+    precondition_failure: dict | None = None
     final_status: FinalStatus | None = None
     summary: str = ""
 
@@ -110,20 +114,22 @@ class AgentExecutor:
         self.persistence = AgentPersistenceService(session)
         self.task_repo = TaskRepository(session)
         self.plan_repo = AgentPlanRepository(session)
+        async def progress(stage: str, message: str) -> None:
+            await self.events.phase(self.task.id, stage, message)
+
         self.tool_context = ToolContext(
             settings=settings,
             session_factory=settings_session_factory(session),
             registry=registry,
             services=services or ToolServices(),
+            progress=progress,
         )
 
         self.max_iterations = task.max_iterations
         self.max_seconds = task.max_seconds
-        self.deadline = (
-            task.started_at + timedelta(seconds=self.max_seconds)
-            if task.started_at is not None
-            else datetime.now(timezone.utc) + timedelta(seconds=self.max_seconds)
-        )
+        # A new execution pass has its own time budget. Time spent waiting
+        # for user approval must not immediately expire a resumed operation.
+        self.deadline = datetime.now(timezone.utc) + timedelta(seconds=self.max_seconds)
 
     # ------------------------------------------------------------------
     # Public entry
@@ -146,8 +152,21 @@ class AgentExecutor:
         iteration_count = checkpoint.iteration_count if checkpoint else 0
         tool_call_count = checkpoint.tool_call_count if checkpoint else 0
         accumulated_evidence: list[Evidence] = []
+        adaptive = self.plan.rationale == ADAPTIVE_RATIONALE
+        prior = (await self.session.execute(select(ExecutionStep).where(
+            (ExecutionStep.task_id == self.task.id if adaptive else ExecutionStep.plan_id == self.plan.id),
+            ExecutionStep.status == StepStatus.SUCCEEDED.value))).scalars().all()
+        for row in prior:
+            for item in row.evidence_json or []:
+                accumulated_evidence.append(Evidence.model_validate(item))
 
-        plan_steps = sorted(self.plan.steps, key=lambda s: s.step_index)
+        plan_steps = [PlanStep(
+            step_id=row.step_id, step_index=row.step_index, kind=row.kind,
+            description=row.description, tool_id=row.tool_id,
+            tool_input=row.tool_input or {}, depends_on=row.depends_on or [],
+            rationale=row.rationale, expected_outcome=row.expected_outcome,
+            risk_hint=row.risk_hint, timeout_seconds=row.timeout_seconds,
+        ) for row in sorted(self.plan.steps, key=lambda s: s.step_index)]
         succeeded = await self.persistence.succeeded_plan_step_ids(self.plan.id)
 
         try:
@@ -158,18 +177,63 @@ class AgentExecutor:
                     return await self._finish_failed(
                         summary=f"Exceeded time budget of {self.max_seconds}s."
                     )
-                if iteration_count >= self.max_iterations:
-                    return await self._finish_budget_exhausted(accumulated_evidence)
-
                 next_step = next(
                     (s for s in plan_steps if s.step_id not in succeeded),
                     None,
                 )
                 if next_step is None:
+                    if adaptive:
+                        if iteration_count >= self.max_iterations:
+                            return await self._finish_budget_exhausted(accumulated_evidence)
+                        return await self._prepare_replan(replan_reason="Observe the result and choose the next action.", accumulated_evidence=accumulated_evidence, iteration_count=iteration_count, tool_call_count=tool_call_count)
                     return await self._finish_completed(
                         accumulated_evidence, iteration_count, tool_call_count
                     )
 
+                if iteration_count >= self.max_iterations and next_step.kind == PlanStepKind.TOOL_CALL:
+                    return await self._finish_budget_exhausted(accumulated_evidence)
+                if not set(next_step.depends_on or []).issubset(succeeded):
+                    return await self._finish_failed(summary="A required plan dependency did not complete.")
+                if next_step.kind == PlanStepKind.FINAL:
+                    if adaptive:
+                        return await self._finish_adaptive(next_step.description, accumulated_evidence, iteration_count, tool_call_count)
+                    return await self._finish_completed(accumulated_evidence, iteration_count, tool_call_count)
+                if (not self.model_name and next_step.step_id == "local_reveal"
+                        and next_step.tool_input == {"path": "$unique_search_result"}):
+                    search_rows = (await self.session.execute(select(ExecutionStep).where(
+                        ExecutionStep.plan_id == self.plan.id,
+                        ExecutionStep.tool_name == "filesystem.search_files",
+                        ExecutionStep.status == StepStatus.SUCCEEDED.value,
+                    ))).scalars().all()
+                    data = search_rows[-1].output_json or {} if len(search_rows) == 1 else {}
+                    results = data.get("results", [])
+                    if data.get("total") != 1 or len(results) != 1 or not isinstance(results[0].get("path"), str):
+                        return await self._finish_completed(accumulated_evidence, iteration_count, tool_call_count)
+                    if not data.get("coverage_complete", False) and next_step.tool_id == "filesystem.open_file":
+                        return await self._finish_completed(accumulated_evidence, iteration_count, tool_call_count)
+                    next_step = next_step.model_copy(update={"tool_input": {"path": results[0]["path"]}})
+                # Direct composed reads are bound to a specific, persisted
+                # verified window, not a potentially ambiguous app name. Never
+                # allow a model-generated plan to inject a binding directive.
+                if (not self.model_name and next_step.tool_id == "desktop.read_window_text"
+                        and (next_step.rationale or "").startswith("bind_verified_window:")):
+                    target_id = next_step.rationale.split(":", 1)[1]
+                    target_row = await self.plan_repo.get_plan_step(self.plan.id, target_id)
+                    bound_rows = (await self.session.execute(select(ExecutionStep).where(
+                        ExecutionStep.plan_id == self.plan.id,
+                        ExecutionStep.plan_step_id == (target_row.id if target_row else -1),
+                        ExecutionStep.status == StepStatus.SUCCEEDED.value,
+                        ExecutionStep.tool_name.in_(["desktop.open_named_window", "desktop.switch_named_window"]),
+                    ))).scalars().all()
+                    output = bound_rows[-1].output_json or {} if len(bound_rows) == 1 else {}
+                    window = output.get("window") or {}
+                    if (not output.get("verified") or not output.get("activated") or window.get("is_protected")
+                            or not isinstance(window.get("handle"), int) or window["handle"] <= 0
+                            or not isinstance(window.get("process_id"), int) or window["process_id"] <= 0):
+                        return await self._finish_failed(summary="No verified predecessor window identity. No text was read.")
+                    next_step = next_step.model_copy(update={"tool_input": {
+                        **(next_step.tool_input or {}), "expected_handle": window["handle"],
+                        "expected_process_id": window["process_id"]}})
                 iteration_count += 1
                 await self.events.emit(
                     task_id=self.task.id,
@@ -190,7 +254,7 @@ class AgentExecutor:
                     iteration_count=iteration_count,
                 )
 
-                if outcome.kind == "paused":
+                if outcome.kind in ("pause", "paused"):
                     return ExecutorOutcome(kind="paused")
                 if outcome.kind == "terminal":
                     return ExecutorOutcome(
@@ -199,6 +263,16 @@ class AgentExecutor:
                         summary=outcome.summary,
                     )
 
+                if outcome.needs_replan:
+                    tool = self.registry.get(next_step.tool_id or "")
+                    # A failed side-effecting action might have partially happened.
+                    # Do not let a model retry it or silently loop.
+                    safe_precondition = adaptive and outcome.precondition_failure is not None
+                    if not self.model_name or (tool is not None and not tool.retry_safe and not safe_precondition):
+                        return await self._finish_failed(summary=outcome.replan_reason or "Tool failed.")
+                    return await self._prepare_replan(
+                        replan_reason=outcome.replan_reason, accumulated_evidence=accumulated_evidence,
+                        iteration_count=iteration_count, tool_call_count=tool_call_count, precondition_failure=outcome.precondition_failure)
                 if outcome.observation is not None:
                     if outcome.observation.status == ObservationStatus.SUCCEEDED:
                         succeeded.add(next_step.step_id)
@@ -209,6 +283,8 @@ class AgentExecutor:
                     elif outcome.observation.status == ObservationStatus.EMPTY:
                         succeeded.add(next_step.step_id)
                     elif outcome.needs_replan:
+                        if not self.model_name:
+                            return await self._finish_failed(summary=outcome.replan_reason or "Direct tool failed.")
                         return await self._prepare_replan(
                             replan_reason=outcome.replan_reason,
                             accumulated_evidence=accumulated_evidence,
@@ -225,7 +301,7 @@ class AgentExecutor:
 
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("executor.unhandled_error")
-            return await self._finish_failed(summary=f"Internal error: {exc}")
+            raise
 
     # ------------------------------------------------------------------
     # Step execution
@@ -275,7 +351,14 @@ class AgentExecutor:
                 fingerprint=invocation.fingerprint,
             )
 
-        if decision.decision == PermissionDecision.REQUIRE_APPROVAL:
+        # Generic UI interactions can submit/delete/send even though the
+        # underlying primitive is nominally reversible. Bind confirmation to
+        # exact arguments rather than granting blanket computer access.
+        adaptive_ui_write = self.plan.rationale == ADAPTIVE_RATIONALE and tool_cls.id in {
+            "desktop.invoke_control", "desktop.click_control", "desktop.set_text",
+            "desktop.send_keys", "desktop.type_text", "desktop.select_item",
+        }
+        if decision.decision == PermissionDecision.REQUIRE_APPROVAL or adaptive_ui_write:
             grant = await permission.find_grant(
                 fingerprint=invocation.fingerprint, task_id=self.task.id
             )
@@ -324,6 +407,7 @@ class AgentExecutor:
         )
         await self.session.commit()
 
+        await self.events.phase(self.task.id, "tool_preflight", f"Checking and invoking {tool_cls.id}.")
         result = await invoke_tool(
             tool_cls=tool_cls,
             raw_arguments=arguments.model_dump(mode="json"),
@@ -355,6 +439,8 @@ class AgentExecutor:
             duration_ms=observation.duration_ms,
         )
         await self.session.commit()
+        logger.info("agent.step.persisted task_id=%s step_id=%s", self.task.id, plan_step.step_id)
+        logger.info("agent.observation.emit.begin task_id=%s", self.task.id)
 
         await self.events.emit(
             task_id=self.task.id,
@@ -368,6 +454,8 @@ class AgentExecutor:
             },
         )
 
+        logger.info("agent.observation.emit.complete task_id=%s", self.task.id)
+        logger.info("agent.checkpoint.begin task_id=%s", self.task.id)
         await self.persistence.write_checkpoint(
             task_id=self.task.id,
             plan_revision=self.plan.revision,
@@ -457,13 +545,14 @@ class AgentExecutor:
                 plan_step,
                 reason=observation.error_message or "Step timed out.",
             )
+        if self.plan.rationale == ADAPTIVE_RATIONALE and proven_precondition(tool_cls.id, observation.error_code):
+            return _StepResult(kind="replan", observation=observation, evidence=None, needs_replan=True, replan_reason=observation.error_message or "Refresh the target before choosing another action.",
+                precondition_failure={"step_id": exec_step.id, "plan_id": self.plan.id, "plan_revision": self.plan.revision,
+                    "tool_id": tool_cls.id, "code": observation.error_code})
         if observation.status == ObservationStatus.FAILED_PERMANENT:
-            return await self._fail_step_permanent(
-                plan_step,
-                tool_cls=tool_cls,
-                reason=observation.error_message or "Tool failed.",
-                fingerprint=invocation.fingerprint,
-            )
+            # The failed execution row has already been persisted.
+            finished = await self._finish_failed(summary=observation.error_message or "Tool failed.")
+            return _StepResult(kind="terminal", observation=observation, evidence=None, needs_replan=False, replan_reason="", final_status=finished.final_status, summary=finished.summary)
         return await self._fail_step_and_request_replan(
             plan_step,
             reason=observation.error_message or "Recoverable failure.",
@@ -540,6 +629,7 @@ class AgentExecutor:
             extra_payload={
                 "step_id": plan_step.step_id,
                 "step_index": plan_step.step_index,
+                "description": plan_step.description,
             },
         )
         await self.persistence.record_step(
@@ -624,6 +714,7 @@ class AgentExecutor:
         accumulated_evidence: list[Evidence],
         iteration_count: int,
         tool_call_count: int,
+        precondition_failure: dict | None = None,
     ) -> ExecutorOutcome:
         await self.events.emit(
             task_id=self.task.id,
@@ -639,6 +730,7 @@ class AgentExecutor:
             last_observation_status=None,
             state={
                 "needs_replan": True,
+                "precondition_failure": precondition_failure,
                 "replan_reason": replan_reason,
                 "evidence": [e.model_dump(mode="json") for e in accumulated_evidence],
             },
@@ -650,36 +742,79 @@ class AgentExecutor:
             summary=f"Replanning after: {replan_reason}",
         )
 
+    async def _finish_adaptive(self, summary, evidence, iteration_count, tool_call_count):
+        # General goals are not mechanically proven merely by the model's claim.
+        # Distinguish model-assessed completion from independently verified work.
+        status = FinalStatus.PARTIALLY_COMPLETED
+        message = "Model-assessed result (review the recorded observations): " + summary
+        await self.persistence.finalize_task(self.task, status=status.value, summary=message,
+            extra={"agent_result": self._compose_final_payload(status, message, evidence, steps_executed=iteration_count, tool_calls=tool_call_count)})
+        await self.session.commit()
+        await self.events.emit(task_id=self.task.id, kind=TaskEventKind.TASK_PARTIALLY_COMPLETED,
+            payload={"summary": message, "status": status.value, "evidence_count": len(evidence)})
+        return ExecutorOutcome(kind="terminal", final_status=status, summary=message)
+
     async def _finish_completed(
         self,
         accumulated_evidence: list[Evidence],
         iteration_count: int,
         tool_call_count: int,
     ) -> ExecutorOutcome:
-        summary = (
-            f"Completed {len(self.plan.steps)} plan step(s). "
-            f"Collected {len(accumulated_evidence)} evidence item(s)."
-        )
+        rows = (await self.session.execute(select(ExecutionStep).where(ExecutionStep.plan_id == self.plan.id, ExecutionStep.status == StepStatus.SUCCEEDED.value).order_by(ExecutionStep.step_index))).scalars().all()
+        searches = [row for row in rows if row.tool_name == "filesystem.search_files"]
+        if searches:
+            count = sum(len((row.output_json or {}).get("results", [])) for row in searches)
+            summary = f"Found {count} matching file result(s)." if count else "No matching files returned from the searched scope. Search coverage may be incomplete."
+        else:
+            summary = f"Executed {len(rows)} step(s); collected {len(accumulated_evidence)} evidence item(s)."
+        desktop_rows = [row for row in rows if row.tool_name in ("desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text")]
+        if desktop_rows and not searches:
+            row = desktop_rows[-1]
+            data = row.output_json or {}
+            if row.tool_name == "desktop.compound_action":
+                summary = str(data.get("message", "Desktop operation finished."))
+                if data.get("expected") is not None:
+                    summary += f" Expected arithmetic result: {data['expected']}."
+            elif row.tool_name in ("desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text"):
+                summary = str(data.get("message", "Desktop operation finished."))
+            elif row.tool_name == "desktop.launch_named_app":
+                summary = f"Launch requested: {data.get('target', 'application')}. Foreground window not verified."
+            elif row.tool_name == "desktop.get_active_window":
+                window = data.get("window") or {}
+                summary = f"Active window: {window.get('title') or window.get('process_name') or 'None'}"
+            else:
+                items = data.get("items") or []
+                summary = f"Returned {len(items)} of {data.get('total', len(items))} entries."
+        if searches and any(not (row.output_json or {}).get("coverage_complete", False) for row in searches):
+            summary += " Search coverage incomplete; check enabled roots and scan limits."
+        launches = [row for row in rows if row.tool_name in ("filesystem.open_containing_folder", "filesystem.open_file") and (row.output_json or {}).get("opened")]
+        if launches:
+            launch = launches[-1]
+            summary += " Explorer launch requested." if launch.tool_name == "filesystem.open_containing_folder" else " Default application launch requested."
+        elif searches and count > 0:
+            summary += " Select a result to reveal or open it."
+        unverified = any((row.tool_name in ("desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text") and not (row.output_json or {}).get("verified")) or (row.tool_name == "desktop.read_window_text" and (row.output_json or {}).get("truncated")) for row in desktop_rows)
+        final_status = FinalStatus.PARTIALLY_COMPLETED if unverified else FinalStatus.COMPLETED
         await self.persistence.finalize_task(
             self.task,
-            status=TaskStatus.COMPLETED.value,
+            status=final_status.value,
             summary=summary,
             extra={"agent_result": self._compose_final_payload(
-                FinalStatus.COMPLETED, summary, accumulated_evidence,
+                final_status, summary, accumulated_evidence,
                 steps_executed=iteration_count, tool_calls=tool_call_count,
             )},
         )
         await self.session.commit()
         await self.events.emit(
             task_id=self.task.id,
-            kind=TaskEventKind.TASK_COMPLETED,
+            kind=TaskEventKind.TASK_PARTIALLY_COMPLETED if unverified else TaskEventKind.TASK_COMPLETED,
             payload={
-                "summary": summary, "status": "completed",
+                "summary": summary, "status": final_status.value,
                 "evidence_count": len(accumulated_evidence),
             },
         )
         return ExecutorOutcome(
-            kind="terminal", final_status=FinalStatus.COMPLETED, summary=summary,
+            kind="terminal", final_status=final_status, summary=summary,
         )
 
     async def _finish_budget_exhausted(

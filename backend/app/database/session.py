@@ -5,7 +5,7 @@ The application uses ``sqlite+aiosqlite``. On every new connection we set:
 - ``foreign_keys=ON``           — SQLite disables FK enforcement by default.
 - ``journal_mode=WAL``          — better concurrency for a local app.
 - ``synchronous=NORMAL``        — balance durability and speed.
-- ``busy_timeout=5000``         — wait up to 5s for write locks.
+- ``busy_timeout=10000``         — wait up to 5s for write locks.
 - ``temp_store=MEMORY``         — keep temporary tables in memory.
 
 The engine and session factory are owned by the FastAPI application state
@@ -36,9 +36,9 @@ def _attach_sqlite_pragmas(engine: AsyncEngine) -> None:
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=10000")
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA synchronous=NORMAL")
-            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.execute("PRAGMA temp_store=MEMORY")
         finally:
             cursor.close()
@@ -52,6 +52,7 @@ def create_engine(settings: Settings) -> AsyncEngine:
         echo=False,
         future=True,
         pool_pre_ping=True,
+        connect_args={"timeout": 10},
     )
     _attach_sqlite_pragmas(engine)
     return engine

@@ -124,11 +124,21 @@ class WindowService:
     def activate(self, hwnd: int) -> None:
         self._assert_exists(hwnd)
         self._assert_not_protected(hwnd)
-        if not set_foreground_window(hwnd):
+        if get_foreground_window() == hwnd:
+            return
+        if is_window_iconic(hwnd):
+            show_window(hwnd, SW_RESTORE)
+        import time
+        for _ in range(3):
+            if set_foreground_window(hwnd):
+                return
+            time.sleep(.15)
+            if get_foreground_window() == hwnd:
+                return
+        if get_foreground_window() != hwnd:
             raise DesktopActionError(
-                "Could not bring the window to the foreground. It may "
-                "belong to an elevated process, in which case you must "
-                "activate it manually.",
+                "Windows refused the foreground request. Use an accessible Invoke/Value action instead, "
+                "or activate this window manually if keyboard input is required.",
                 code="activate_failed",
             )
 

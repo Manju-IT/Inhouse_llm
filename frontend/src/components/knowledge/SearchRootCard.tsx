@@ -1,4 +1,4 @@
-import { Folder, FolderX, Pause, Play, Trash2 } from "lucide-react";
+import { Folder, Pause, Play, Trash2 } from "lucide-react";
 import type { SearchRoot } from "../../api/types";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";

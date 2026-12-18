@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Info, Square, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  useCancelTask, useConversations, useCreateConversation,
+  useApproval, useDecideApproval, useCancelTask, useConversations, useCreateConversation,
   useCreateTask, useDeleteConversation, useMessages, useModelPreferences,
-  useModels, useProviderStatus, useTask,
+  useModels, useProviderStatus, useTask, useTaskSteps, useTasks,
 } from "../api/queries";
 import { apiClient } from "../api/client";
 import { AgentModeToggle, type AssistantMode } from "../components/agent/AgentModeToggle";
@@ -46,16 +46,37 @@ function taskTone(status: TaskStatus): BadgeTone {
 function AgentTaskPanel({
   task,
   onNewTask,
+  onFileAction,
 }: {
   task: Task;
   onNewTask: () => void;
+  onFileAction: (instruction: string) => void;
 }) {
   const taskQuery = useTask(task.public_id);
   const currentTask = taskQuery.data ?? task;
   const { events, error, isTerminal } = useTaskEventStream(task.public_id);
   const cancel = useCancelTask();
+  const approvalEvent = [...events].reverse().find(e => e.kind === "approval.requested");
+  const approvalId = currentTask.status === "waiting_for_approval" && approvalEvent
+    ? Number(approvalEvent.payload.approval_id) : null;
+  const approvalQuery = useApproval(approvalId);
+  const decideApproval = useDecideApproval();
+  const approval = approvalQuery.data;
+  const stepsQuery = useTaskSteps(task.public_id);
+  const { refetch } = stepsQuery;
+  useEffect(() => { void refetch(); }, [events.length, currentTask.status, refetch]);
+  const files = new Map<string, string>();
+  for (const step of stepsQuery.data?.items ?? []) {
+    if (step.tool_name !== "filesystem.search_files" || step.status !== "succeeded") continue;
+    const results = step.output_json?.results;
+    if (!Array.isArray(results)) continue;
+    for (const result of results) {
+      if (result && typeof result.path === "string" && typeof result.filename === "string") files.set(result.path, result.filename);
+    }
+  }
 
   const isTerminalStatus = isTerminal || TERMINAL.includes(currentTask.status);
+  const lastPhase = [...events].reverse().find(event => event.kind === "execution.phase");
 
   const handleCancel = async () => {
     try {
@@ -98,6 +119,12 @@ function AgentTaskPanel({
         </div>
       </Card>
 
+      {lastPhase && <Card className="space-y-1">
+        <div className="text-xs text-fg-muted">{isTerminalStatus ? "Last execution stage" : "Current execution stage"}</div>
+        <p className="text-sm font-medium">{String(lastPhase.payload.message ?? lastPhase.payload.stage ?? "")}</p>
+        <div className="text-xs text-fg-muted font-mono">{String(lastPhase.payload.stage ?? "")}</div>
+      </Card>}
+      {currentTask.error && <Card className="border-danger/40"><p className="text-sm text-danger">{currentTask.error}</p></Card>}
       {error ? (
         <Card className="border-danger/40">
           <p className="text-sm text-danger">
@@ -106,6 +133,46 @@ function AgentTaskPanel({
         </Card>
       ) : null}
 
+      {approval && approval.status === "pending" && <Card className="border-warning/40 space-y-2">
+        <h3 className="text-sm font-semibold">Action requires your approval</h3>
+        <p className="text-sm">{String(approval.payload.description ?? approval.payload.tool_name ?? approval.scope)}</p>
+        <pre className="text-xs whitespace-pre-wrap break-all">{JSON.stringify(approval.payload.arguments, null, 2)}</pre>
+        <p className="text-xs text-fg-muted">Check the target application and action before approving. Only these arguments will be authorized.</p>
+        <div className="flex gap-2">
+          {(["granted", "denied"] as const).map(decision => <Button key={decision} size="sm" variant={decision === "granted" ? "primary" : "secondary"}
+            loading={decideApproval.isPending} onClick={async () => {
+              try { await decideApproval.mutateAsync({approvalId: approval.id, decision}); }
+              catch (err) { notify.error(err instanceof Error ? err.message : "Approval request failed."); }
+            }}>{decision === "granted" ? "Approve action" : "Deny"}</Button>)}
+        </div>
+      </Card>}
+      {files.size > 0 && <Card className="space-y-3">
+        <h3 className="text-sm font-semibold">Matching files ({files.size})</h3>
+        {Array.from(files.entries()).map(([path, name]) => <div key={path} className="border border-border rounded p-3 space-y-2">
+          <div className="font-medium text-sm">{name}</div>
+          <div className="text-xs font-mono break-all select-all">{path}</div>
+          <div className="flex gap-2 flex-wrap">
+            <Button size="sm" variant="secondary" disabled={!isTerminalStatus} onClick={() => onFileAction(`reveal file "${path}"`)}>Show in Explorer</Button>
+            <Button size="sm" variant="secondary" disabled={!isTerminalStatus} onClick={() => onFileAction(`open file "${path}"`)}>Open file</Button>
+          </div>
+        </div>)}
+      </Card>}
+      {(stepsQuery.data?.items ?? []).filter(step => step.status === "succeeded" && ["desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text"].includes(step.tool_name ?? "")).map((step, index) => {
+        const data = step.output_json ?? {};
+        const items = Array.isArray(data.items) ? data.items : data.window ? [data.window] : [];
+        return <Card key={`desktop-${index}`} className="space-y-2">
+          <h3 className="text-sm font-semibold">Desktop results</h3>
+          {items.map((item, i) => <div key={i} className="border border-border rounded p-2 text-sm break-all">
+            {String(item.display_name ?? item.title ?? item.name ?? item.process_name ?? "Unnamed window")}
+            {item.pid != null && <div className="text-xs text-fg-muted">PID: {String(item.pid)}</div>}
+          </div>)}
+          {typeof data.message === "string" && <p className="text-sm">{data.message}</p>}
+          {typeof data.text === "string" && <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-sm select-text border border-border rounded p-2">{data.text}</pre>}
+          {data.truncated === true && <p className="text-xs text-fg-muted">Partial accessibility result. Some content may be missing.</p>}
+          {typeof data.target === "string" && <p className="text-sm">Launch requested: {data.target}</p>}
+          {!items.length && !data.target && <p className="text-sm">No entries returned.</p>}
+        </Card>;
+      })}
       <ExecutionTimeline
         events={events}
         emptyHint={
@@ -128,6 +195,7 @@ export default function AssistantPage() {
   const prefsQuery = useModelPreferences();
   const statusQuery = useProviderStatus();
   const conversationsQuery = useConversations();
+  const taskHistory = useTasks();
 
   const [mode, setMode] = useState<AssistantMode>("chat");
   const [currentConversationId, setCurrentConversationId] = useState<number | null>(null);
@@ -318,13 +386,16 @@ export default function AssistantPage() {
     if (mode === "chat") await streaming.cancel();
   };
 
+  const activeTaskQuery = useTask(activeTask?.public_id ?? null);
+  const taskRunning = activeTask !== null && !TERMINAL.includes((activeTaskQuery.data ?? activeTask).status);
+
   const composerDisabled =
-    activeTask !== null ||
-    (mode === "chat" && (!effectiveModel || !reachable));
+    createTask.isPending ||
+    (mode === "chat" && (taskRunning || !effectiveModel || !reachable));
 
   const disabledReason =
-    activeTask !== null
-      ? "An agent task is running. Cancel or finish it to start another."
+    mode === "chat" && taskRunning
+      ? "An agent task is running. Finish or cancel it before chatting."
       : mode === "chat" && !reachable
         ? "Ollama is unreachable. Start the Ollama service and try again."
         : mode === "chat" && !effectiveModel
@@ -351,13 +422,13 @@ export default function AssistantPage() {
                 notify.warning("Finish or stop the current stream first.");
                 return;
               }
-              if (activeTask) {
+              if (taskRunning) {
                 notify.warning("Finish or cancel the active task first.");
                 return;
               }
               setMode(m);
             }}
-            disabled={streaming.isStreaming || activeTask !== null}
+            disabled={streaming.isStreaming || taskRunning}
           />
           {mode === "chat" ? (
             <div className="flex-1 min-w-[220px] max-w-sm">
@@ -377,6 +448,13 @@ export default function AssistantPage() {
           </div>
         </div>
 
+        {mode === "agent" && <div className="border-b border-border p-2 flex gap-2 items-center">
+          <label htmlFor="agent-history" className="text-xs">Task history</label>
+          <select id="agent-history" className="min-w-0 flex-1 bg-transparent text-sm" disabled={taskRunning} value={activeTask?.public_id ?? ""} onChange={e => setActiveTask(taskHistory.data?.items.find(t => t.public_id === e.target.value) ?? null)}>
+            <option value="">Select previous task</option>
+            {(taskHistory.data?.items ?? []).map(t => <option key={t.public_id} value={t.public_id}>{t.instruction} — {activeTaskQuery.data?.public_id === t.public_id ? activeTaskQuery.data.status : t.status}</option>)}
+          </select>
+        </div>}
         {modelsQuery.isLoading && mode === "chat" ? (
           <div className="p-6"><Spinner label="Loading models…" /></div>
         ) : null}
@@ -388,8 +466,10 @@ export default function AssistantPage() {
           />
         ) : activeTask ? (
           <AgentTaskPanel
+            key={activeTask.public_id}
             task={activeTask}
             onNewTask={() => setActiveTask(null)}
+            onFileAction={handleAgentSend}
           />
         ) : (
           <div className="flex-1 flex items-center justify-center p-8 text-center">

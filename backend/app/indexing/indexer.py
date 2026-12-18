@@ -208,6 +208,7 @@ class Indexer:
                             file_repo=file_repo, chunk_repo=chunk_repo,
                             run_row=run_row, outcome=outcome,
                         )
+                        await session.commit()
                     await asyncio.sleep(0)
 
                 await session.commit()
@@ -284,7 +285,11 @@ class Indexer:
                 rebuild=False, file_repo=file_repo, chunk_repo=chunk_repo,
                 run_row=run_row, outcome=outcome,
             )
-        except Exception as exc:
+        except Exception:
+            await session.rollback()
+            await session.refresh(run_row)
+            run_row.failed_count += 1
+            outcome.failed_count += 1
             logger.exception("indexer.path_failed", extra={"path": path_str[:200]})
 
     # ------------------------------------------------------------------
@@ -406,12 +411,14 @@ class Indexer:
                         chunk_repo=chunk_repo, run_row=run_row, outcome=outcome,
                     )
                 except Exception:
-                    logger.exception(
-                        "indexer.file_failed",
-                        extra={"path": str(discovered.path)[:200]},
-                    )
+                    # Do not continue on a failed SQLAlchemy transaction.
+                    await session.rollback()
+                    logger.exception("indexer.file_failed", extra={"path": str(discovered.path)[:200]})
+                    await session.refresh(run_row)
                     outcome.failed_count += 1
                     run_row.failed_count += 1
+                await session.commit()
+                await asyncio.sleep(0)
 
             outcome.total_files = run_row.total_files
             outcome.processed_files = run_row.processed_files
@@ -440,6 +447,15 @@ class Indexer:
         existing = await file_repo.get_by_path(path_str)
         now = datetime.now(timezone.utc)
 
+        # Extraction can take 30s per document. Never hold a SQLite write
+        # transaction during document IO (including the run progress update).
+        unchanged = (not rebuild and existing is not None
+                     and existing.file_fingerprint == fingerprint
+                     and existing.status == IndexStatus.INDEXED.value)
+        result = None
+        if not unchanged and discovered.size_bytes <= self.settings.index_max_file_size_bytes and is_indexable(discovered.file_kind):
+            await session.commit()
+            result = await self._extract(discovered.path, discovered.document_kind)
         row = await file_repo.upsert_file(
             path=path_str, filename=discovered.path.name,
             extension=discovered.extension, size_bytes=discovered.size_bytes,
@@ -481,7 +497,7 @@ class Indexer:
             run_row.indexed_count += 1
             return
 
-        result = await self._extract(discovered.path, discovered.document_kind)
+        assert result is not None
         if result.status == ExtractionStatus.ERROR:
             await file_repo.update_extraction(
                 row, status=IndexStatus.FAILED,

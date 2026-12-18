@@ -30,9 +30,6 @@ export default function IntegrationsPage() {
   const [connectProvider, setConnectProvider] = useState<IntegrationProviderName | null>(null);
 
   const accountsByProvider = useMemo(() => {
-    const map: Record<string, typeof accountsQuery.data extends infer T
-      ? T extends { items: infer I } ? I : never
-      : never> = {};
     const items = accountsQuery.data?.items ?? [];
     const grouped: Record<string, typeof items> = {};
     for (const account of items) {

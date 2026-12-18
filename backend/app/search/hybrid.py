@@ -98,6 +98,7 @@ def fuse(
             document_kind=hit.document_kind,
             score=combined,
             score_parts=parts.as_dict(),
+            indexed=hit.provider != "live",
             match_reasons=[hit.match_reason] if hit.match_reason else [],
         )
 

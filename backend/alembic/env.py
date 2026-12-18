@@ -22,8 +22,10 @@ from app.database import models as _models  # noqa: F401  (import side-effects)
 
 config = context.config
 
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# Application startup already configures logging. Do not replace its
+# handlers or disable its loggers when migrations run in-process.
+if config.config_file_name is not None and not config.attributes.get("preserve_app_logging", False):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 def _resolve_url() -> str:

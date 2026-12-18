@@ -64,7 +64,7 @@ class OpenContainingFolderTool(Tool):
         try:
             if sys.platform == "win32":
                 if resolved.is_file():
-                    subprocess.Popen(["explorer", "/select,", str(resolved)])
+                    subprocess.Popen(["explorer.exe", f"/select,{resolved}"])
                 else:
                     os.startfile(str(folder))  # type: ignore[attr-defined]
                 method = "explorer"

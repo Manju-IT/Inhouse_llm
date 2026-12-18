@@ -107,6 +107,7 @@ class DesktopManager:
         self.clipboard = clipboard or ClipboardService()
         self.safety = safety or EmergencyStop()
         self.registry = registry or ObservationRegistry()
+        self._pending_action: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -228,7 +229,37 @@ class DesktopManager:
         if not self.feature_enabled():
             raise DesktopNotAvailableError()
         self.safety.assert_not_stopped()
-        return await self._run_sync(fn, *args, **kwargs)
+        from .errors import DesktopActionError
+        if self._pending_action is not None and not self._pending_action.done():
+            raise DesktopActionError("A previous desktop action is still running. Wait, inspect the target, and do not retry yet.", code="desktop_action_busy")
+        # Keep the worker reference until it really finishes. Cancelling an
+        # asyncio waiter cannot terminate an in-flight native Windows call.
+        import threading
+        cancelled = threading.Event()
+        def guarded():
+            from .safety import _action_guard
+            def check():
+                if cancelled.is_set():
+                    raise DesktopActionError("Desktop action cancelled before input.", code="desktop_cancelled")
+                self.safety.assert_not_stopped()
+            token = _action_guard.set(check)
+            try:
+                check()
+                return fn(*args, **kwargs)
+            finally:
+                _action_guard.reset(token)
+        pending = asyncio.create_task(self._run_sync(guarded))
+        self._pending_action = pending
+        def done(task):
+            if not task.cancelled():
+                task.exception()  # retrieve exceptions even if the waiter timed out
+        pending.add_done_callback(done)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            cancelled.set()
+            logger.warning("desktop.action.cancelled_waiter; native worker may still be finishing")
+            raise
 
     def _assert_available(self) -> None:
         if not self.feature_enabled():
@@ -263,6 +294,9 @@ class DesktopManager:
     # ------------------------------------------------------------------
     # Launcher
     # ------------------------------------------------------------------
+
+    async def launch_builtin(self, name: str) -> tuple[int, str]:
+        return await self._run_action(self.launcher.launch_builtin, name)
 
     async def launch_installed(self, app_id: str) -> tuple[int, str]:
         self._assert_available()
@@ -452,6 +486,17 @@ class DesktopManager:
             settings=self.settings,
             registry=self.registry,
         )
+
+    async def fill_blank_notepad_editor(self, hwnd: int, observation_id: str, control_index: int, text: str) -> bool:
+        from .interaction import fill_blank_notepad_editor_sync
+        return await self._run_action(fill_blank_notepad_editor_sync, hwnd,
+            observation_id=observation_id, index=control_index, text=text,
+            settings=self.settings, registry=self.registry)
+
+    async def read_visible_window_text(self, hwnd: int, max_chars: int):
+        self._assert_available()
+        from .visible_text import read_visible_window_text_sync
+        return await self._run_sync(read_visible_window_text_sync, self.settings, hwnd, max_chars)
 
     async def read_text(
         self, hwnd: int, observation_id: str, control_index: int, *, max_chars: int = 20_000

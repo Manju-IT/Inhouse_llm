@@ -94,14 +94,15 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_model: str | None = None
     ollama_request_timeout_seconds: float = Field(default=120.0, gt=0.0)
+    agent_planner_timeout_seconds: float = Field(default=180.0, ge=10.0, le=3600.0)
 
     # --- Filesystem permission boundary --------------------------------
     approved_roots: list[Path] = Field(default_factory=_default_approved_roots)
 
     # --- Execution bounds (agent) --------------------------------------
     max_concurrent_tasks: int = Field(default=2, ge=1, le=16)
-    max_tool_iterations: int = Field(default=12, ge=1, le=100)
-    max_execution_seconds: int = Field(default=300, ge=10, le=3600)
+    max_tool_iterations: int = Field(default=20, ge=1, le=100)
+    max_execution_seconds: int = Field(default=600, ge=10, le=3600)
     tool_timeout_seconds: float = Field(default=60.0, gt=0.0)
     task_queue_poll_seconds: float = Field(default=0.5, gt=0.0)
 

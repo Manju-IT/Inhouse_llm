@@ -38,7 +38,7 @@ from .contracts import (
     ProviderStatus,
     StreamEvent,
 )
-from .errors import ProviderError
+from .errors import ProviderError, ProviderTimeoutError
 from .ollama import OllamaProvider
 
 
@@ -66,7 +66,7 @@ class LLMManager:
             connect=5.0,
             read=self._settings.ollama_request_timeout_seconds,
         )
-        self._client = httpx.AsyncClient(timeout=timeout)
+        self._client = httpx.AsyncClient(timeout=timeout, trust_env=False)
 
         ollama = OllamaProvider.from_settings(self._settings, client=self._client)
         self._providers[ollama.provider_id] = ollama
@@ -149,9 +149,8 @@ class LLMManager:
         if not refresh and provider_id in self._last_models:
             return self._last_models[provider_id]
 
-        semaphore = self._semaphores[provider_id]
-        async with semaphore.acquire():
-            models = await self.provider(provider_id).list_models()
+        # Model metadata does not run inference. Do not wait behind a long chat.
+        models = await self.provider(provider_id).list_models()
 
         self._last_models[provider_id] = models
         self._last_discovery_at[provider_id] = datetime.now(timezone.utc)
@@ -230,10 +229,35 @@ class LLMManager:
         request: ChatRequest,
         *,
         provider_id: str = "ollama",
+        queue_timeout: float | None = None,
+        progress=None,
     ) -> ChatResponse:
         semaphore = self._semaphores[provider_id]
-        async with semaphore.acquire():
-            return await self.provider(provider_id).chat(request)
+        lease = semaphore.acquire()
+        if progress:
+            await progress("model_queue", f"Waiting for an inference slot for {request.model}.")
+        try:
+            # Do not use wait_for on __aenter__: a concurrent cancellation can
+            # otherwise orphan an acquired semaphore lease.
+            async with asyncio.timeout(queue_timeout):
+                await lease.__aenter__()
+        except TimeoutError as exc:
+            raise ProviderTimeoutError("Local inference queue is busy; no chat request was sent.", code="inference_queue_busy") from exc
+        try:
+            if progress:
+                await progress("model_request", f"Dispatching POST /api/chat for {request.model}.")
+            provider = self.provider(provider_id)
+            # Agent requests need live generation diagnostics. Ordinary chat
+            # and other API clients retain their existing response behavior.
+            if progress and request.response_mode in {"json", "json_schema"} and not request.tools:
+                result = await provider.chat_planner(request, progress=progress)
+            else:
+                result = await provider.chat(request)
+            if progress:
+                await progress("model_response", f"Ollama returned a response from {request.model}.")
+            return result
+        finally:
+            await lease.__aexit__(None, None, None)
 
     async def stream_chat(
         self,

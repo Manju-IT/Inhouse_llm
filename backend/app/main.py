@@ -116,6 +116,7 @@ def _register_lifespan(app: FastAPI) -> None:
             registered = register_initial_tools(
                 tool_registry,
                 integrations_enabled=settings.integrations_enabled,
+                desktop_enabled=settings.enable_desktop_automation,
             )
             logger.info(
                 "tools.registration_complete",
@@ -190,6 +191,17 @@ def _register_lifespan(app: FastAPI) -> None:
         )
         _app.state.attachment_service = attachment_service
 
+        desktop_manager = None
+        if settings.enable_desktop_automation:
+            try:
+                from .desktop.manager import DesktopManager
+                desktop_manager = DesktopManager(settings=settings)
+                await desktop_manager.start()
+            except Exception:
+                logger.exception("desktop.start_failed")
+                desktop_manager = None
+        _app.state.desktop_manager = desktop_manager
+
         event_bus = EventBus()
         _app.state.event_bus = event_bus
 
@@ -205,6 +217,7 @@ def _register_lifespan(app: FastAPI) -> None:
             browser_manager=browser_manager,
             integration_registry=integration_registry,
             attachment_service=attachment_service,
+            desktop_manager=desktop_manager,
         )
         _app.state.agent_orchestrator = orchestrator
 
@@ -266,6 +279,12 @@ def _register_lifespan(app: FastAPI) -> None:
                     await runner.stop()
                 except Exception:
                     logger.exception("task_runner.stop_failed")
+
+            if desktop_manager is not None:
+                try:
+                    await desktop_manager.stop()
+                except Exception:
+                    logger.exception("desktop.stop_failed")
 
             browser_ref: BrowserSessionManager | None = getattr(
                 _app.state, "browser_manager", None

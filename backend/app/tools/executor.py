@@ -79,7 +79,9 @@ async def invoke_tool(
 
     # 2. Availability.
     try:
-        available, reason = await tool_cls.is_available(context)
+        available, reason = await asyncio.wait_for(tool_cls.is_available(context), timeout=5.0)
+    except asyncio.TimeoutError:
+        return ToolExecutionResult(status=ObservationStatus.TIMEOUT, error_code="availability_timeout", error_message=f"{tool_cls.id}: availability check timed out after 5 seconds.", duration_ms=_ms_since(started), retry_safe=False)
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("tool.availability_check_failed", extra={"tool": tool_cls.id})
         return ToolExecutionResult(
@@ -98,7 +100,7 @@ async def invoke_tool(
 
     # 3. Execute with timeout.
     tool = tool_cls()
-    timeout = timeout_override or tool_cls.timeout_seconds
+    timeout = min(timeout_override or tool_cls.timeout_seconds, tool_cls.timeout_seconds)
     try:
         output = await asyncio.wait_for(
             tool.execute(arguments, context),
@@ -108,8 +110,9 @@ async def invoke_tool(
         return ToolExecutionResult(
             status=ObservationStatus.TIMEOUT,
             error_code="timeout",
-            error_message=f"Tool exceeded {timeout:.1f}s timeout.",
+            error_message=f"{tool_cls.id} exceeded {timeout:.1f}s timeout. Check the last recorded phase. If input was already attempted, inspect the app before retrying.",
             duration_ms=_ms_since(started),
+            retry_safe=tool_cls.retry_safe,
         )
     except ToolPermanentError as exc:
         return ToolExecutionResult(
@@ -156,7 +159,17 @@ async def invoke_tool(
         )
 
     serialized = serialize_output(output)
-    empty = not serialized
+    # Desktop adapters return a structured result even when the native action
+    # failed. Do not translate an explicit ok=false into tool success.
+    native = serialized.get("result")
+    if tool_cls.category == "desktop" and isinstance(native, dict) and native.get("ok") is False:
+        return ToolExecutionResult(
+            status=ObservationStatus.FAILED_PERMANENT,
+            output=serialized, error_code=native.get("error_code") or "desktop_action_failed",
+            error_message=native.get("message") or "Desktop action failed.",
+            duration_ms=_ms_since(started), retry_safe=False,
+        )
+    empty = not serialized or (tool_cls.id == "filesystem.search_files" and serialized.get("results") == [])
 
     return ToolExecutionResult(
         status=ObservationStatus.EMPTY if empty else ObservationStatus.SUCCEEDED,

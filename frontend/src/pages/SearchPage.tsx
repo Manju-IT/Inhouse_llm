@@ -94,7 +94,7 @@ export default function SearchPage() {
       <header>
         <h1 className="text-xl font-semibold">Unified Search</h1>
         <p className="text-sm text-fg-muted">
-          Search your indexed files by name or content. Results are ranked by
+          Search live local filenames or indexed document content. Results are ranked by
           filename match, keyword relevance, and semantic similarity when enabled.
         </p>
       </header>
@@ -123,8 +123,8 @@ export default function SearchPage() {
           </Button>
         </form>
         <div className="flex flex-wrap gap-2 text-xs text-fg-muted">
-          {providerLabel ? (
-            <Badge tone="neutral">provider: {providerLabel}</Badge>
+          {(results?.provider || providerLabel) ? (
+            <Badge tone="neutral">provider: {results?.provider || providerLabel}</Badge>
           ) : null}
           {results ? (
             <>
@@ -136,6 +136,15 @@ export default function SearchPage() {
             </>
           ) : null}
         </div>
+        {results?.warnings?.map((warning, i) => (
+          <p key={i} className="text-sm text-fg-muted">{warning}</p>
+        ))}
+        {results?.roots_searched && (
+          <p className="text-xs text-fg-muted">Search scope: {results.roots_searched.join(" · ") || "No enabled approved folders"}</p>
+        )}
+        {results?.coverage_complete === false && (
+          <p className="text-xs text-fg-muted">Coverage is incomplete or depends on indexed content.</p>
+        )}
       </Card>
 
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">

@@ -3,7 +3,6 @@ import type { SearchResult } from "../../api/types";
 import { Badge } from "../primitives/Badge";
 import { Button } from "../primitives/Button";
 import { notify } from "../../lib/notify";
-import { apiClient } from "../../api/client";
 
 function humanSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

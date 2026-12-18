@@ -52,7 +52,6 @@ export function ProviderCard({
   instructions,
   accounts,
   onConnect,
-  onDisconnect,
 }: Props) {
   const hasAccounts = accounts.length > 0;
   const canConnect = instructions.available_now;

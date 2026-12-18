@@ -138,11 +138,19 @@ async def decide_approval(
     writer = AgentEventWriter(session, bus)
     parent_task_id = approval.task_id
     requeued = False
-    if new_status == ApprovalStatus.GRANTED and parent_task_id is not None:
+    if parent_task_id is not None:
         task = await session.get(Task, parent_task_id)
         if task is not None and task.status == TaskStatus.WAITING_FOR_APPROVAL.value:
-            await TaskRepository(session).transition(task, TaskStatus.QUEUED)
-            requeued = True
+            if new_status == ApprovalStatus.GRANTED:
+                await TaskRepository(session).transition(task, TaskStatus.QUEUED)
+                requeued = True
+            else:
+                await TaskRepository(session).transition(task, TaskStatus.INTERRUPTED,
+                    result_summary="The requested action was denied. No further actions were executed.")
+                from sqlalchemy import update
+                from ...database.models import ExecutionStep
+                await session.execute(update(ExecutionStep).where(ExecutionStep.task_id == parent_task_id,
+                    ExecutionStep.status == "pending").values(status="skipped", error="User denied the action."))
 
     await session.commit()
 

@@ -196,6 +196,8 @@ class AgentPersistenceService:
             if isinstance(safe, dict):
                 existing.update(safe)
             task.extra = existing
+        if status == TaskStatus.FAILED.value:
+            task.error = redact(summary)
         if status in (
             TaskStatus.COMPLETED.value,
             TaskStatus.PARTIALLY_COMPLETED.value,

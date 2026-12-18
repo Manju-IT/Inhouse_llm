@@ -128,6 +128,7 @@ class AuditSeverity(str, Enum):
 
 
 class TaskEventKind(str, Enum):
+    EXECUTION_PHASE = "execution.phase"
     TASK_STARTED = "task.started"
     PLAN_CREATED = "plan.created"
     PLAN_REVISED = "plan.revised"

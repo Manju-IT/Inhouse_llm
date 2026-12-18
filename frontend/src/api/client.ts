@@ -17,7 +17,6 @@ import type {
   ChatResponse,
   ClickRequest,
   CompareResult,
-  ConnectionInstructions,
   Conversation,
   ConversationList,
   CredentialBackendStatus,
@@ -39,6 +38,7 @@ import type {
   IntegrationAttachmentList,
   IntegrationProviderList,
   IntegrationProviderName,
+  IntegrationHit,
   IntegrationSearchRequest,
   IntegrationSearchResults,
   KnowledgeStatus,
@@ -49,7 +49,6 @@ import type {
   ModelPreferences,
   NavigateRequest,
   ObserveResponse,
-  PageObservation,
   PlanList,
   PressKeyRequest,
   ProviderConfig,
@@ -122,15 +121,13 @@ async function fetchJson<T>(
   }
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+    const signal = options.signal ?? AbortSignal.timeout(25000);
+    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, signal });
   } catch (err) {
-    throw new ApiError(
-      "network_error",
-      err instanceof Error
-        ? `Cannot reach backend at ${API_BASE_URL}: ${err.message}`
-        : `Cannot reach backend at ${API_BASE_URL}`,
-      0,
-    );
+    const timedOut = err instanceof DOMException && err.name === "TimeoutError";
+    const message = timedOut ? "Backend request timed out. Check task history before resubmitting a write."
+      : `Request to ${API_BASE_URL} failed (connection, browser policy, or backend unavailable).`;
+    throw new ApiError(timedOut ? "request_timeout" : "network_error", message, 0);
   }
   if (!response.ok) {
     let code = `http_${response.status}`;

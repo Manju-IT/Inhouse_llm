@@ -7,6 +7,7 @@ the catalog.
 from __future__ import annotations
 
 import json
+import re
 from typing import Iterable
 
 from pydantic import BaseModel
@@ -158,6 +159,7 @@ Safety rules that constrain what the plan can do:
 Discovery and launch:
 - ``desktop.list_installed_apps`` returns app_ids from the Start Menu and
   registry. ``desktop.launch_app(app_id=...)`` launches by app_id.
+  ``desktop.launch_named_app(name=...)`` resolves an exact installed display name when available.
 - ``desktop.open_path(path=...)`` opens a file or folder from an approved
   filesystem root (same rules as the filesystem tools).
 - ``desktop.list_windows`` lists visible top-level windows. Each window
@@ -245,8 +247,33 @@ def _has_category(registry: ToolRegistry, category: str) -> bool:
         return False
 
 
-def build_planner_system_prompt(registry: ToolRegistry) -> str:
-    catalog = _render_tool_catalog(registry.list_all())
+def select_planner_tools(registry: ToolRegistry, instruction: str = "") -> list[type[Tool]]:
+    """Narrow obvious single-domain objectives; retain full catalog when ambiguous."""
+    patterns = {
+        "integrations": r"\b(gmail|outlook|email|e-mail|google drive|calendar|attachment)\b",
+        "desktop": r"\b(window|windows|application|applications|app|apps|notepad|calculator|vs code|clipboard)\b",
+        "browser": r"\b(browser|website|webpage|web page|url|youtube|https?)\b",
+        "filesystem": r"\b(file|files|folder|folders|directory|directories|desktop|documents|downloads|pdf|resume|laptop)\b",
+        "documents": r"\b(summarize|summarise|compare|document|documents|pdf|read)\b",
+    }
+    categories = {category for category, pattern in patterns.items() if re.search(pattern, instruction, re.I)}
+    if not categories or re.search(r"\b(anywhere|everything|all sources|wherever|across)\b", instruction, re.I):
+        return registry.list_all()
+    if "documents" in categories:
+        categories.add("filesystem")
+    if "integrations" in categories:
+        categories.update(("browser", "filesystem", "documents"))
+    if "desktop" in categories:
+        categories.add("filesystem")
+    categories.add("system")
+    selected = [tool for tool in registry.list_all() if tool.category in categories]
+    return selected or registry.list_all()
+
+
+def build_planner_system_prompt(registry: ToolRegistry, instruction: str = "") -> str:
+    tools = select_planner_tools(registry, instruction)
+    categories = {tool.category for tool in tools}
+    catalog = _render_tool_catalog(tools)
     parts: list[str] = [
         "You are the planner for PersonalOS AI, a local-first assistant.\n"
         "You translate a single user objective into a bounded, structured\n"
@@ -254,14 +281,14 @@ def build_planner_system_prompt(registry: ToolRegistry) -> str:
         _PLAN_FORMAT_BLOCK,
         _SAFETY_BLOCK,
     ]
-    if _has_category(registry, "browser"):
+    if "browser" in categories:
         parts.append(_BROWSER_BLOCK)
-    if _has_category(registry, "integrations"):
+    if "integrations" in categories:
         parts.append(_INTEGRATIONS_BLOCK)
-    if _has_category(registry, "desktop"):
+    if "desktop" in categories:
         parts.append(_DESKTOP_BLOCK)
     parts.append(
-        "Available tools (this is the complete catalog; no others exist):\n"
+        "Available tools for this plan (use only these):\n"
         f"{catalog}\n"
     )
     return "\n".join(parts)

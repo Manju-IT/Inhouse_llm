@@ -72,6 +72,9 @@ class SearchResults(BaseModel):
     limit: int
     provider: str
     semantic_used: bool
+    coverage_complete: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    roots_searched: list[str] = Field(default_factory=list)
     results: list[SearchResult]
 
 

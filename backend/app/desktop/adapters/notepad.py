@@ -53,7 +53,7 @@ class NotepadAdapter(Adapter):
                     wrappers_to_keep.append(
                         (current, _supported_patterns(current))
                     )
-            if depth < 4:
+            if depth < 7:
                 try:
                     children = list(current.children())
                 except Exception:
@@ -95,6 +95,8 @@ class NotepadAdapter(Adapter):
                     selected=info.selected,
                 )
             )
+        if not any(c.role in (DesktopControlRole.EDIT, DesktopControlRole.DOCUMENT) for c in controls):
+            return None
         return (self.name, controls)
 
 

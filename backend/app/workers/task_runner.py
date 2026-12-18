@@ -47,12 +47,17 @@ class TaskRunner:
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._processor: TaskProcessor | None = None
+        self._recovery_pending: set[int] = set()
 
     async def start(self, processor: TaskProcessor) -> None:
         """Start the poll loop. Must be called once from the app lifespan."""
         if self._loop_task is not None and not self._loop_task.done():
             raise RuntimeError("TaskRunner is already running.")
         self._processor = processor
+        from ..agent.task_recovery import recover_orphaned_tasks
+        recovered = await recover_orphaned_tasks(self.session_factory)
+        if recovered:
+            logger.warning("task_runner.recovered_orphans count=%s", recovered)
         self._stop_event.clear()
         self._loop_task = asyncio.create_task(self._run(), name="task-runner")
         logger.info("task_runner.started")
@@ -95,6 +100,16 @@ class TaskRunner:
         if self._processor is None:
             return 0
 
+        if self._recovery_pending:
+            from ..agent.task_recovery import record_terminal_failure
+            for task_id in tuple(self._recovery_pending):
+                try:
+                    await record_terminal_failure(self.session_factory, task_id,
+                        "Previous execution could not save terminal state. Review partial actions.", interrupted=True)
+                    self._recovery_pending.discard(task_id)
+                except Exception:
+                    logger.exception("task_runner.deferred_recovery_failed task_id=%s", task_id)
+                    return 0
         async with self.session_factory() as session:
             repo = TaskRepository(session)
             tasks = await repo.list_pickable(limit=self.batch_size)
@@ -107,4 +122,12 @@ class TaskRunner:
                 logger.exception(
                     "task_runner.processor_failed", extra={"task_id": task_id}
                 )
+                from ..agent.task_recovery import record_terminal_failure
+                try:
+                    await record_terminal_failure(self.session_factory, task_id,
+                        "Execution was interrupted while saving task state. Review partial actions before retrying.",
+                        interrupted=True)
+                except Exception:
+                    logger.exception("task_runner.recovery_failed task_id=%s", task_id)
+                    self._recovery_pending.add(task_id)
         return len(task_ids)

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
+from sqlalchemy import select
+from ...database.models import SearchRoot
+from ...security.paths import is_under_any
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,6 +31,7 @@ class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1, max_length=500)
+    folder_scope: Literal["desktop", "documents", "downloads"] | None = None
     file_kinds: list[_FileKind] | None = None
     document_kinds: list[_DocumentKind] | None = None
     extensions: list[str] | None = None
@@ -58,13 +63,16 @@ class _Output(BaseModel):
     provider: str
     results: list[_ResultItem]
     total: int
+    coverage_complete: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    roots_searched: list[str] = Field(default_factory=list)
 
 
 class SearchFilesTool(Tool):
     id = "filesystem.search_files"
     name = "Search files by name"
     description = (
-        "Search indexed files by filename. Returns up to ``limit`` results "
+        "Search approved local files by filename, including unindexed files. Returns up to ``limit`` results "
         "with match reasons and scores. Use this for objectives like "
         '"find my resume" when the user knows part of the filename.'
     )
@@ -83,7 +91,20 @@ class SearchFilesTool(Tool):
             raise ToolPermanentError(
                 "Search service is not available.", code="unavailable"
             )
+        root_ids = None
+        if arguments.folder_scope:
+            async with context.session_factory() as session:
+                roots = (await session.execute(select(SearchRoot).where(SearchRoot.enabled.is_(True)))).scalars().all()
+                root_ids = [root.id for root in roots
+                            if Path(root.path).name.casefold() == arguments.folder_scope
+                            and is_under_any(Path(root.path), context.settings.approved_roots)]
+            if not root_ids:
+                raise ToolPermanentError(
+                    f"No enabled approved {arguments.folder_scope} search root. Add it in Knowledge Index.",
+                    code="search_root_unavailable",
+                )
         request = SearchRequest(
+            search_root_ids=root_ids,
             query=arguments.query,
             mode=SearchMode.FILENAME,
             limit=arguments.limit,
@@ -116,4 +137,7 @@ class SearchFilesTool(Tool):
                 for r in results.results
             ],
             total=results.total,
+            coverage_complete=results.coverage_complete,
+            warnings=results.warnings,
+            roots_searched=results.roots_searched,
         )

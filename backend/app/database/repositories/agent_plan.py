@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 
 from .base import BaseRepository
 from ..models import AgentPlan, AgentPlanStep
@@ -20,7 +21,7 @@ class AgentPlanRepository(BaseRepository[AgentPlan]):
 
     async def latest_for_task(self, task_id: int) -> AgentPlan | None:
         stmt = (
-            select(AgentPlan)
+            select(AgentPlan).options(selectinload(AgentPlan.steps))
             .where(AgentPlan.task_id == task_id)
             .order_by(AgentPlan.revision.desc())
             .limit(1)
@@ -29,7 +30,7 @@ class AgentPlanRepository(BaseRepository[AgentPlan]):
         return result.scalar_one_or_none()
 
     async def get_revision(self, task_id: int, revision: int) -> AgentPlan | None:
-        stmt = select(AgentPlan).where(
+        stmt = select(AgentPlan).options(selectinload(AgentPlan.steps)).where(
             AgentPlan.task_id == task_id, AgentPlan.revision == revision
         )
         result = await self.session.execute(stmt)
@@ -37,7 +38,7 @@ class AgentPlanRepository(BaseRepository[AgentPlan]):
 
     async def list_for_task(self, task_id: int) -> list[AgentPlan]:
         stmt = (
-            select(AgentPlan)
+            select(AgentPlan).options(selectinload(AgentPlan.steps))
             .where(AgentPlan.task_id == task_id)
             .order_by(AgentPlan.revision.asc())
         )

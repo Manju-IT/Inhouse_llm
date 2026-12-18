@@ -6,7 +6,12 @@ Phase 7 adds ``desktop_manager`` so desktop tools can reach it through
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+import time
+import traceback
+import sys
 from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,15 +22,18 @@ from ..database.models import AgentPlan, Task
 from ..database.repositories import (
     AgentPlanRepository,
     ModelRepository,
-    TaskRepository,
+    TaskRepository, TaskEventRepository,
 )
 from ..llm.manager import LLMManager
+from ..llm.errors import ProviderError
 from ..tools.base import ToolServices
 from ..tools.registry import ToolRegistry
 from .contracts import AgentPlanDraft, PlanStep
+from .adaptive import RATIONALE as ADAPTIVE_RATIONALE, history_for, next_action
 from .events import AgentEventWriter, EventBus
 from .executor import AgentExecutor
 from .planner import Planner, PlanValidationError
+from .intent_router import filename_plan, desktop_plan
 from .recovery import ResumeAction, decide_resume
 from .service import AgentPersistenceService
 
@@ -44,8 +52,9 @@ logger = logging.getLogger(__name__)
 
 
 _DEFAULT_TEMPERATURE = 0.3
-_DEFAULT_CONTEXT = 8192
-_DEFAULT_OUTPUT = 2048
+_DEFAULT_CONTEXT = 4096
+_DEFAULT_OUTPUT = 384
+_DIAGNOSTIC_BUILD = "phase7I-20261216"
 
 
 class AgentOrchestrator:
@@ -90,6 +99,69 @@ class AgentOrchestrator:
         )
 
     async def run(self, task_id: int) -> None:
+        started = time.monotonic()
+        async with self.session_factory() as session:
+            task = await session.get(Task, task_id)
+            if task is None:
+                return
+            # Count active execution time across adaptive revisions, but
+            # exclude time waiting in the queue or for user confirmation.
+            prior_elapsed = float((task.extra or {}).get("agent_active_seconds", 0))
+            budget = max(0.01, task.max_seconds - prior_elapsed)
+        try:
+            logger.info("agent.execution.start task_id=%s budget=%s", task_id, budget)
+            # Poll cancellation independently of model latency. Cancelling a
+            # native action cannot undo input already delivered.
+            async def watch_cancel():
+                while True:
+                    async with self.session_factory() as check:
+                        current = await check.get(Task, task_id)
+                        if current is None or current.cancel_requested:
+                            return
+                    await asyncio.sleep(1)
+            execution = asyncio.create_task(self._run_task(task_id))
+            watcher = asyncio.create_task(watch_cancel())
+            try:
+                done, _ = await asyncio.wait({execution, watcher}, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+                if execution in done:
+                    await execution
+                elif watcher in done:
+                    await watcher
+                    execution.cancel()
+                    await asyncio.gather(execution, return_exceptions=True)
+                    await self._record_failure(task_id, "Cancelled by user. Review any partially completed desktop action.")
+                else:
+                    raise asyncio.TimeoutError()
+            finally:
+                for work in (execution, watcher):
+                    if not work.done():
+                        work.cancel()
+                await asyncio.gather(execution, watcher, return_exceptions=True)
+        except asyncio.TimeoutError:
+            logger.exception("agent.execution.timeout task_id=%s", task_id)
+            await self._record_failure(task_id, f"Execution exceeded its remaining time budget ({budget:.0f} seconds).", include_stage=True)
+        except Exception as exc:
+            logger.exception("agent.execution.failed task_id=%s", task_id)
+            # Independent diagnostic channel, even if logging is disabled.
+            print(f"AGENT EXECUTION EXCEPTION task_id={task_id}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            await self._record_failure(task_id, f"Internal execution error ({type(exc).__name__}). See backend log.")
+        finally:
+            try:
+                async with self.session_factory() as accounting:
+                    current = await accounting.get(Task, task_id)
+                    if current and current.status in {TaskStatus.QUEUED.value, TaskStatus.WAITING_FOR_APPROVAL.value}:
+                        current.extra = {**(current.extra or {}), "agent_active_seconds": prior_elapsed + time.monotonic() - started}
+                        await accounting.commit()
+            except Exception:
+                logger.exception("agent.budget_accounting_failed task=%s", task_id)
+
+    async def _record_failure(self, task_id: int, summary: str, *, include_stage: bool = False) -> None:
+        from .task_recovery import record_terminal_failure
+        await record_terminal_failure(self.session_factory, task_id, summary, bus=self.event_bus, include_stage=include_stage)
+
+    async def _run_task(self, task_id: int) -> None:
         async with self.session_factory() as session:
             task = await session.get(Task, task_id)
             if task is None:
@@ -117,21 +189,10 @@ class AgentOrchestrator:
                 )
                 return
 
-            model_name = await self._resolve_model(session)
-            if model_name is None:
-                await AgentPersistenceService(session).finalize_task(
-                    task,
-                    status=TaskStatus.FAILED.value,
-                    summary="No usable local model is installed.",
-                )
-                await session.commit()
-                await AgentEventWriter(session, self.event_bus).emit(
-                    task_id=task.id,
-                    kind=TaskEventKind.TASK_FAILED,
-                    payload={"summary": "No model available."},
-                )
-                return
-
+            writer = AgentEventWriter(session, self.event_bus)
+            await TaskRepository(session).transition(task, TaskStatus.RUNNING)
+            await session.commit()
+            await writer.phase(task.id, "routing", "Inspecting the objective.", build=_DIAGNOSTIC_BUILD)
             preferences = await ModelRepository(session).get_preferences("ollama")
             temperature = (
                 preferences.temperature
@@ -179,17 +240,82 @@ class AgentOrchestrator:
                 )
                 return
 
-            plan, _draft = await self._select_or_create_plan(
-                session=session,
-                task=task,
-                model_name=model_name,
-                plan_repo=plan_repo,
-                latest_plan=latest_plan,
-                latest_checkpoint=latest_checkpoint,
-                temperature=temperature,
-                context_length=context_length,
-                output_limit=output_limit,
-            )
+            direct = filename_plan(task.instruction) or desktop_plan(task.instruction)
+            if direct is not None:
+                ids = [step.tool_id for step in direct.steps if step.tool_id]
+                missing = [tool_id for tool_id in ids if self.registry.get(tool_id) is None]
+                desktop = any(tool_id.startswith("desktop.") for tool_id in ids)
+                await writer.phase(task.id, "direct_preflight", "Checking direct tool availability.", tools=ids, model_required=False)
+                reason = None
+                if desktop and not self.settings.enable_desktop_automation:
+                    reason = "Desktop automation is disabled. Set PERSONALOS_ENABLE_DESKTOP_AUTOMATION=true in backend/.env and restart."
+                elif missing:
+                    reason = "Required tools not registered: " + ", ".join(missing) + ". Check backend startup and patch installation."
+                elif desktop and self.desktop_manager is None:
+                    reason = "Desktop manager did not initialize. Check backend startup logs."
+                elif any(t == "filesystem.search_files" for t in ids) and self.search_service is None:
+                    reason = "Local search service did not initialize."
+                if reason:
+                    logger.error("agent.direct_unavailable: %s", reason)
+                    await AgentPersistenceService(session).finalize_task(task, status=TaskStatus.FAILED.value, summary=reason)
+                    await session.commit()
+                    await AgentEventWriter(session, self.event_bus).emit(task_id=task.id, kind=TaskEventKind.TASK_FAILED, payload={"summary": reason})
+                    return
+                await writer.phase(task.id, "direct_route", "Direct tool route; Ollama is not needed.", tools=ids, model_required=False)
+            else:
+                await writer.phase(task.id, "model_route", "Objective requires a local model plan.", model_required=True)
+            needs_replan = bool(latest_checkpoint and latest_checkpoint.state_json and latest_checkpoint.state_json.get("needs_replan") and (latest_plan is None or latest_checkpoint.plan_revision == latest_plan.revision))
+            direct_resume = bool(direct and latest_plan and not needs_replan and latest_plan.rationale == direct.rationale)
+            if direct and (latest_plan is None or direct_resume):
+                model_name = ""  # Executor does not invoke a model for direct plans.
+                if latest_plan is None:
+                    plan, _draft = await self._persist_plan(session=session, task=task, plan_repo=plan_repo, draft=direct, event_writer=AgentEventWriter(session, self.event_bus))
+                else:
+                    plan = latest_plan
+            else:
+                # Never silently send a recognized direct action to a model after a
+                # failed/foreign previous plan. The user can submit a new task.
+                if direct is not None:
+                    reason = "Previous direct workflow needs review. Start a new task; no model fallback or automatic replay."
+                    await persistence.finalize_task(task, status=TaskStatus.FAILED.value, summary=reason)
+                    await session.commit()
+                    await writer.emit(task_id=task.id, kind=TaskEventKind.TASK_FAILED, payload={"summary": reason})
+                    return
+                await writer.phase(task.id, "model_discovery", "Resolving the selected planning model.")
+                try:
+                    model_name = await asyncio.wait_for(self._resolve_model(session), timeout=15)
+                except (asyncio.TimeoutError, ProviderError) as exc:
+                    reason = "Model discovery timed out after 15 seconds." if isinstance(exc, asyncio.TimeoutError) else f"Model discovery failed: {exc.message}"
+                    await persistence.finalize_task(task, status=TaskStatus.FAILED.value, summary=reason)
+                    await session.commit()
+                    await writer.emit(task_id=task.id, kind=TaskEventKind.TASK_FAILED, payload={"summary": reason})
+                    return
+                if model_name is None:
+                    await AgentPersistenceService(session).finalize_task(
+                        task,
+                        status=TaskStatus.FAILED.value,
+                        summary="No usable local model is installed.",
+                    )
+                    await session.commit()
+                    await AgentEventWriter(session, self.event_bus).emit(
+                        task_id=task.id,
+                        kind=TaskEventKind.TASK_FAILED,
+                        payload={"summary": "No model available."},
+                    )
+                    return
+
+                await writer.phase(task.id, "model_planning", f"Preparing a plan with {model_name}.", model=model_name)
+                plan, _draft = await self._select_or_create_plan(
+                    session=session,
+                    task=task,
+                    model_name=model_name,
+                    plan_repo=plan_repo,
+                    latest_plan=latest_plan,
+                    latest_checkpoint=latest_checkpoint,
+                    temperature=temperature,
+                    context_length=context_length,
+                    output_limit=output_limit,
+                )
             if plan is None:
                 return
 
@@ -216,6 +342,7 @@ class AgentOrchestrator:
                 output_limit=output_limit,
                 services=self._services(),
             )
+            await writer.phase(task.id, "execution", "Executing the persisted plan.", model_required=bool(model_name))
             await executor.run()
 
     async def _select_or_create_plan(
@@ -231,6 +358,10 @@ class AgentOrchestrator:
         context_length: int,
         output_limit: int,
     ) -> tuple[AgentPlan | None, AgentPlanDraft | None]:
+        task_id_for_failure = task.id
+        async def progress(stage: str, message: str) -> None:
+            await writer.phase(task_id_for_failure, stage, message, model=model_name)
+
         planner = Planner(
             manager=self.manager,
             registry=self.registry,
@@ -238,6 +369,7 @@ class AgentOrchestrator:
             temperature=temperature,
             context_length=context_length,
             output_limit=output_limit,
+            progress=progress,
         )
         persistence = AgentPersistenceService(session)
         writer = AgentEventWriter(session, self.event_bus)
@@ -246,17 +378,36 @@ class AgentOrchestrator:
             latest_checkpoint
             and latest_checkpoint.state_json
             and latest_checkpoint.state_json.get("needs_replan")
+            and (latest_plan is None or latest_checkpoint.plan_revision == latest_plan.revision)
         )
 
         try:
-            if latest_plan is None:
-                draft = await planner.plan(task=task)
+            if latest_plan is None and re.match(r"^\s*(explain|define|describe|what is|what are)\b", task.instruction, re.I):
+                draft = await asyncio.wait_for(planner.plan(task=task), timeout=self.settings.agent_planner_timeout_seconds)
+                return await self._persist_plan(session=session, task=task, plan_repo=plan_repo, draft=draft, event_writer=writer)
+            if latest_plan is None or (needs_replan and latest_plan.rationale == ADAPTIVE_RATIONALE):
+                history = await history_for(session, task.id)
+                instruction = task.instruction
+                await session.commit()  # no database transaction across inference
+                draft = await asyncio.wait_for(next_action(
+                    manager=self.manager, registry=self.registry, model=model_name,
+                    instruction=instruction, history=history, context_length=context_length,
+                    output_limit=output_limit, progress=progress,
+                    desktop_enabled=self.settings.enable_desktop_automation,
+                    precondition_failure=(latest_checkpoint.state_json or {}).get("precondition_failure") if needs_replan and latest_checkpoint else None,
+                ), timeout=self.settings.agent_planner_timeout_seconds)
+                await session.refresh(task, attribute_names=["cancel_requested"])
+                if task.cancel_requested:
+                    await session.rollback()
+                    await self._record_failure(task_id_for_failure, "Task cancelled before executing the proposed action.")
+                    return None, None
                 return await self._persist_plan(
                     session=session,
                     task=task,
                     plan_repo=plan_repo,
                     draft=draft,
                     event_writer=writer,
+                    is_replan=latest_plan is not None,
                 )
             if needs_replan:
                 state = latest_checkpoint.state_json or {}
@@ -267,7 +418,7 @@ class AgentOrchestrator:
                         "summary": state.get("replan_reason", ""),
                     }
                 ]
-                draft = await planner.replan(
+                draft = await asyncio.wait_for(planner.replan(
                     task=task,
                     previous_plan=_draft_from_plan(latest_plan),
                     observations=observations,
@@ -277,7 +428,7 @@ class AgentOrchestrator:
                         task.max_iterations
                         - (latest_checkpoint.iteration_count or 0),
                     ),
-                )
+                ), timeout=self.settings.agent_planner_timeout_seconds)
                 return await self._persist_plan(
                     session=session,
                     task=task,
@@ -288,18 +439,10 @@ class AgentOrchestrator:
                 )
             return latest_plan, _draft_from_plan(latest_plan)
 
-        except PlanValidationError as exc:
-            await persistence.finalize_task(
-                task,
-                status=TaskStatus.FAILED.value,
-                summary=f"Planner failed: {exc.message}",
-            )
-            await session.commit()
-            await writer.emit(
-                task_id=task.id,
-                kind=TaskEventKind.TASK_FAILED,
-                payload={"summary": exc.message},
-            )
+        except (PlanValidationError, asyncio.TimeoutError) as exc:
+            message = exc.message if isinstance(exc, PlanValidationError) else f"Planning exceeded {self.settings.agent_planner_timeout_seconds:g} seconds. The last model phase is shown above."
+            await session.rollback()
+            await self._record_failure(task_id_for_failure, f"Planner failed: {message}")
             return None, None
 
     async def _persist_plan(
@@ -373,12 +516,14 @@ class AgentOrchestrator:
 
     async def _resolve_model(self, session: AsyncSession) -> str | None:
         try:
-            models = await self.manager.list_models(refresh=True)
-        except Exception:
-            models = self.manager.last_models() or []
-        names = {m.name for m in models}
+            models = self.manager.last_models() or await self.manager.list_models(refresh=True)
+        except ProviderError:
+            models = self.manager.last_models()
+            if not models:
+                raise
+        names = {m.name for m in models if m.capabilities.embeddings is not True or m.capabilities.text_generation is True}
         prefs = await ModelRepository(session).get_preferences("ollama")
-        preferred = prefs.chat_model if prefs else None
+        preferred = (prefs.planner_model or prefs.chat_model) if prefs else None
         return await self.manager.resolve_default_model(
             preferred=preferred,
             discovered_names=names,

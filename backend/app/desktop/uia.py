@@ -35,7 +35,7 @@ from typing import Callable
 
 from ..config import Settings
 from ..database.enums import DesktopControlRole
-from ._win32 import is_available
+from ._win32 import is_available, get_window_pid, process_name_for_pid
 from .contracts import ControlInfo, WindowObservation
 from .errors import (
     DesktopActionError,
@@ -461,7 +461,7 @@ def observe_window_sync(
         observation_id=observation_id,
         window_handle=int(hwnd),
         window_title=window_title,
-        process_name=None,  # populated by the manager
+        process_name=process_name_for_pid(get_window_pid(hwnd)),
         captured_at=datetime.now(timezone.utc),
         controls=controls,
         truncated=truncated,

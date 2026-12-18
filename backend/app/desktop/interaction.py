@@ -123,6 +123,8 @@ def _execute_uia_action(
             kind, "desktop_not_available", reason or "UIA unavailable.", hwnd
         )
     try:
+        from .safety import assert_not_protected, assert_action_live
+        assert_not_protected(settings, hwnd)
         if require_foreground:
             _assert_foreground(hwnd, settings)
         control_info, wrapper = resolve_wrapper_sync(
@@ -131,6 +133,10 @@ def _execute_uia_action(
             index=index,
             registry=registry,
         )
+        assert_not_protected(settings, hwnd)
+        assert_action_live()
+        if require_foreground:
+            _assert_foreground(hwnd, settings)
         action_fn(wrapper, control_info)
     except DesktopForegroundError as exc:
         return _fail(kind, exc.code, exc.message, hwnd)
@@ -685,6 +691,9 @@ def send_keys_sync(
         # Import lazily so we do not require UIAWrapper at module load.
         from .uia import _connect_window  # noqa: PLC0415
         root = _connect_window(hwnd)
+        from .safety import assert_action_live
+        assert_action_live()
+        _assert_foreground(hwnd, settings)
         root.type_keys(keys, pause=0.01)
     except DesktopForegroundError as exc:
         return _fail(DesktopInteractionKind.SEND_KEYS, exc.code, exc.message, hwnd)
@@ -717,3 +726,69 @@ __all__ = [
     "send_keys_sync",
     "set_text_sync",
 ]
+
+def _strict_editor_text(wrapper) -> str:
+    """Read actual text, never accessibility label or an empty-on-error fallback."""
+    for pattern in ("value", "text"):
+        try:
+            iface = getattr(wrapper, f"iface_{pattern}", None)
+            if iface is None:
+                continue
+            value = iface.CurrentValue if pattern == "value" else iface.DocumentRange.GetText(-1)
+            if isinstance(value, str):
+                # TextPattern can expose an implicit trailing paragraph mark.
+                return value.removesuffix("\r\n").removesuffix("\r") if pattern == "text" else value
+        except Exception:
+            continue
+    raise DesktopActionError("Could not read the actual editor contents; input was not attempted.", code="editor_unreadable")
+
+
+def fill_blank_notepad_editor_sync(hwnd: int, *, observation_id: str, index: int,
+                                  text: str, settings: Settings, registry: ObservationRegistry) -> bool:
+    """Set a proven blank Notepad editor, with a literal-key fallback for TextPattern editors."""
+    from .safety import assert_not_protected, assert_action_live
+    from .windows import WindowService
+    assert_not_protected(settings, hwnd)
+    window = WindowService(settings=settings).get_window(hwnd)
+    if not window or (window.process_name or "").casefold() not in {"notepad", "notepad.exe"}:
+        raise DesktopActionError("Target is no longer Notepad.", code="wrong_target")
+    if get_foreground_window() != hwnd:
+        raise DesktopForegroundError("Notepad is not foreground; no input sent.")
+    info, wrapper = resolve_wrapper_sync(hwnd, observation_id=observation_id, index=index, registry=registry)
+    if info.role not in (DesktopControlRole.EDIT, DesktopControlRole.DOCUMENT) or not info.enabled or not info.visible:
+        raise DesktopActionError("Notepad editor is stale or not editable.", code="editor_not_editable")
+    if _strict_editor_text(wrapper) != "":
+        raise DesktopActionError("Editor is not blank; existing text preserved.", code="editor_not_blank")
+    try:
+        value_iface = getattr(wrapper, "iface_value", None)
+    except Exception:
+        value_iface = None
+    # Do not fall back after an attempted write: it may have partly succeeded.
+    if value_iface is not None and not value_iface.CurrentIsReadOnly:
+        if get_foreground_window() != hwnd:
+            raise DesktopForegroundError("Notepad lost foreground; no input sent.")
+        assert_action_live()
+        value_iface.SetValue(text)
+    else:
+        if not text.isprintable():
+            raise DesktopActionError("Keyboard fallback supports printable, single-line text only.", code="unsupported_text")
+        assert_action_live()
+        wrapper.set_focus()
+        if get_foreground_window() != hwnd or not wrapper.element_info.element.CurrentHasKeyboardFocus:
+            raise DesktopForegroundError("Notepad editor did not receive focus; no input sent.")
+        if _strict_editor_text(wrapper) != "":
+            raise DesktopActionError("Editor is no longer blank; no input sent.", code="editor_not_blank")
+        if get_foreground_window() != hwnd or not wrapper.element_info.element.CurrentHasKeyboardFocus:
+            raise DesktopForegroundError("Notepad lost focus; no input sent.")
+        from pywinauto.keyboard import send_keys
+        # Escape pywinauto metacharacters, never interpret user text as shortcuts.
+        for ch in text:
+            assert_action_live()
+            if get_foreground_window() != hwnd or not wrapper.element_info.element.CurrentHasKeyboardFocus:
+                raise DesktopForegroundError("Notepad lost focus during input. Inspect any partial text; no further keys sent.")
+            literal = "{" + ch + "}" if ch in "+^%~(){}" else ch
+            send_keys(literal, with_spaces=True, pause=0.01, vk_packet=True)
+    try:
+        return _strict_editor_text(wrapper) == text
+    except DesktopActionError:
+        return False

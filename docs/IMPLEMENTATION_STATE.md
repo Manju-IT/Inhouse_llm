@@ -1,3 +1,7 @@
+# Current status: Phase 7G
+
+This document below is a historical Phase 3 snapshot, not the current feature list. For current architecture, upgrade notes, behavior and limitations see [Phase 7G](PHASE_7G.md).
+
 # PersonalOS AI — Implementation State
 
 This document is sufficient to resume development of PersonalOS AI in a

@@ -54,6 +54,23 @@ class ResumeDecision:
     reason: str
 
 
+# Only errors known to occur before performing the requested mutation.
+# Never use arbitrary provider/model prose as proof of a safe failure.
+_PRECONDITIONS = {
+    "desktop.launch_named_app": {"app_name_unresolved"},
+    "desktop.open_named_window": {"app_name_unresolved"},
+    "desktop.invoke_control": {"stale_control", "not_foreground", "window_not_found", "no_invoke_pattern"},
+    "desktop.set_text": {"stale_control", "not_foreground", "window_not_found", "no_value_pattern"},
+    "desktop.click_control": {"stale_control", "not_foreground", "window_not_found"},
+    "desktop.activate_window": {"window_not_found"},
+    "desktop.switch_named_window": {"window_name_unresolved", "window_name_ambiguous", "window_not_found"},
+}
+
+
+def proven_precondition(tool_id, error_code):
+    return error_code in _PRECONDITIONS.get(tool_id, set())
+
+
 def decide_resume(
     *,
     task: Task,
@@ -131,6 +148,21 @@ def decide_resume(
         )
 
     if last_step.status == StepStatus.FAILED.value:
+        state = checkpoint.state_json or {}
+        proof = state.get("precondition_failure") or {}
+        if (
+            has_plan and state.get("needs_replan") is True
+            and checkpoint.next_step_index is None
+            and checkpoint.task_id == task.id == last_step.task_id
+            and last_step.observation_status in ("failed_permanent", "failed_recoverable")
+            and proof.get("step_id") == last_step.id
+            and proof.get("plan_id") == last_step.plan_id
+            and proof.get("plan_revision") == checkpoint.plan_revision
+            and proof.get("tool_id") == last_step.tool_name
+            and proven_precondition(last_step.tool_name, proof.get("code"))
+        ):
+            # Replan from fresh state, not replay the failed tool.
+            return ResumeDecision(ResumeAction.RESUME_FROM_STEP, None, "confirmed_precondition_replan")
         # The checkpoint may predate the failure. If the checkpoint's
         # next_step_index points at the failed step, retry it only if
         # its side effects are safe to replay.
@@ -190,6 +222,8 @@ def _classify_last_step(
             next_step_index=None,
             reason=f"{fallback_reason}_interrupted_side_effect",
         )
+    if last_step.status == StepStatus.FAILED.value and side_effect not in (SideEffectKind.READ, SideEffectKind.NONE):
+        return ResumeDecision(ResumeAction.INTERRUPT, None, "failed_side_effecting_step_requires_review")
     if not has_plan:
         return ResumeDecision(
             action=ResumeAction.RESUME_FROM_START,

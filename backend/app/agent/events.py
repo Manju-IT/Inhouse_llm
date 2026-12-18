@@ -94,6 +94,11 @@ class AgentEventWriter:
         self.repo = TaskEventRepository(session)
         self.bus = bus
 
+    async def phase(self, task_id: int, stage: str, message: str, **details: Any) -> None:
+        logger.info("agent.phase task=%s stage=%s %s", task_id, stage, message)
+        await self.emit(task_id=task_id, kind=TaskEventKind.EXECUTION_PHASE,
+                        payload={"stage": stage, "message": message, **details})
+
     async def emit(
         self,
         *,

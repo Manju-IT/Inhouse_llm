@@ -185,3 +185,37 @@ class OpenPathTool(Tool):
             raise_for_desktop_error(exc)
             raise
         return _OpenPathOutput(opened=True, path=resolved)
+
+class _NamedAppInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+
+
+class LaunchNamedAppTool(LaunchAppTool):
+    id = "desktop.launch_named_app"
+    name = "Launch an installed application by name"
+    description = "Resolve an exact discovered application name and launch it. Ambiguous or missing names are rejected; no arbitrary command execution."
+    input_schema = _NamedAppInput
+    timeout_seconds = 60.0
+
+    async def execute(self, arguments: _NamedAppInput, context: ToolContext) -> _LaunchAppOutput:
+        from ..base import ToolPermanentError
+        mgr = require_manager(context)
+        try:
+            if arguments.name.strip().casefold() in {"notepad", "calculator"}:
+                pid, target = await mgr.launch_builtin(arguments.name.strip())
+                return _LaunchAppOutput(launched=True, pid=pid, target=arguments.name.strip(), note="Launch requested; foreground window not independently verified.")
+            apps = await mgr.list_installed_apps()
+            if not apps:
+                await mgr.refresh_discovery()
+                apps = await mgr.list_installed_apps()
+            matches = {a.app_id: a for a in apps if a.display_name.strip().casefold() == arguments.name.strip().casefold()}
+            if len(matches) != 1:
+                raise ToolPermanentError(f"Expected one exact installed app named {arguments.name}; found {len(matches)}. List installed applications to check names.", code="app_name_unresolved")
+            pid, target = await mgr.launch_installed(next(iter(matches)))
+        except ToolPermanentError:
+            raise
+        except Exception as exc:
+            raise_for_desktop_error(exc)
+            raise
+        return _LaunchAppOutput(launched=True, pid=pid, target=next(iter(matches.values())).display_name, note="Launch requested; foreground window not independently verified.")

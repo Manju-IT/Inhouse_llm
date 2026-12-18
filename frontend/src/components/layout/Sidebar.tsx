@@ -73,7 +73,7 @@ export function Sidebar() {
 
       {/* Footer */}
       <div className="px-4 py-3 border-t border-border text-xs text-fg-muted">
-        Phase 1 · Foundation
+        Phase 7I · Composed workflows
       </div>
     </aside>
   );

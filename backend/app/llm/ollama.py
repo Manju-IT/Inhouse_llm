@@ -278,6 +278,8 @@ class OllamaProvider:
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
         body = self._build_chat_body(request, stream=False)
+        started = time.monotonic()
+        logger.info("ollama.chat.request_start model=%s num_ctx=%s num_predict=%s", request.model, request.context_length, request.output_limit)
         try:
             response = await self._client.post(
                 f"{self.base_url}/api/chat",
@@ -293,15 +295,19 @@ class OllamaProvider:
                 "Ollama timed out during chat generation."
             ) from exc
 
+        logger.info("ollama.chat.response model=%s status=%s elapsed_ms=%.0f", request.model, response.status_code, (time.monotonic()-started)*1000)
         if response.status_code == 404:
             raise ModelNotFoundError(f"Model not found: {request.model}")
         if response.status_code >= 400:
             text = response.text
+            logger.error("Ollama chat HTTP %s: %s", response.status_code, text[:300])
             if "out of memory" in text.lower() or "oom" in text.lower():
                 raise ProviderError(
                     "The model does not fit in available RAM.",
                     code="out_of_memory",
                 )
+            if "forcibly closed" in text.lower() or "runner" in text.lower() or "connection reset" in text.lower():
+                raise ProviderError("Ollama accepted the request but its model runner failed. Inspect the Ollama server log.", code="model_runner_failed")
             raise ProviderError(
                 f"Ollama returned HTTP {response.status_code}.",
                 code=f"http_{response.status_code}",
@@ -321,6 +327,70 @@ class OllamaProvider:
     # ------------------------------------------------------------------
     # Chat (streaming)
     # ------------------------------------------------------------------
+
+    async def chat_planner(self, request: ChatRequest, *, progress=None) -> ChatResponse:
+        """Collect a complete streamed decision and report non-sensitive timing.
+
+        An HTTP read timeout now measures absence of stream data, not the
+        duration of the entire completion. The orchestrator still enforces
+        an independent wall-clock planning/task budget.
+        """
+        from contextlib import aclosing
+
+        started = time.monotonic()
+        last_progress = started
+        received_headers = False
+        first_token = False
+        answer_chars = 0
+        parts = []
+        logger.info("ollama.planner.start model=%s num_ctx=%s num_predict=%s prompt_chars=%s",
+            request.model, request.context_length, request.output_limit,
+            sum(len(message.content) for message in request.messages))
+
+        async def report(stage, message):
+            if progress:
+                await progress(stage, message)
+
+        try:
+            async with aclosing(self.stream_chat(request)) as stream:
+                async for event in stream:
+                    now = time.monotonic()
+                    if event.kind == "start":
+                        received_headers = True
+                        await report("model_wait_token", "Ollama opened the response stream; waiting for model output.")
+                    elif event.kind in ("delta", "thinking"):
+                        if not first_token:
+                            first_token = True
+                            last_progress = now
+                            await report("model_generating", f"Ollama began generating after {now-started:.1f}s. Waiting for a complete validated decision.")
+                        if event.kind == "delta" and event.text_delta:
+                            answer_chars += len(event.text_delta)
+                            if answer_chars > 16000:
+                                raise ProviderError("Planner produced an oversized response. No tool was executed.", code="planner_output_limit")
+                            parts.append(event.text_delta)
+                        if now-last_progress >= 5:
+                            last_progress = now
+                            await report("model_generating", f"Local model is generating ({now-started:.0f}s elapsed); no tool has executed.")
+                    elif event.kind == "error":
+                        raise ProviderError(event.error_message or "Ollama stream reported an error.", code=event.error_code or "provider_error")
+                    elif event.kind == "done":
+                        text = "".join(parts)
+                        if not text.strip():
+                            raise ProviderError("Ollama finished without producing a usable planner answer. No tool was executed.", code="empty_planner_answer")
+                        usage = event.usage or UsageStats()
+                        logger.info("ollama.planner.complete model=%s elapsed_ms=%.0f load_ms=%s prompt_tokens=%s output_tokens=%s finish=%s",
+                            request.model, (now-started)*1000, usage.load_duration_ms, usage.prompt_tokens, usage.completion_tokens, event.finish_reason)
+                        await report("model_decision_ready", f"Complete response received in {now-started:.1f}s; validating tool arguments.")
+                        return ChatResponse(model=event.model or request.model,
+                            message=ChatMessage(role="assistant", content=text),
+                            finish_reason=event.finish_reason, usage=usage)
+        except ProviderTimeoutError as exc:
+            stage = "after output began" if first_token else ("before the first generated token" if received_headers else "before response headers")
+            raise ProviderTimeoutError(f"Ollama stopped responding {stage} ({time.monotonic()-started:.1f}s elapsed). No tool was executed from this model request.",
+                code="planner_stream_timeout", details={"received_headers": received_headers, "received_tokens": first_token}) from exc
+        except httpx.TransportError as exc:
+            raise ProviderError(f"Ollama connection failed during planning ({type(exc).__name__}). Check its server log.", code="model_runner_failed") from exc
+        raise ProviderError("Ollama stream ended without a completion event. No partial model output was executed.", code="incomplete_model_response")
 
     async def stream_chat(
         self,
@@ -343,11 +413,14 @@ class OllamaProvider:
                 if response.status_code >= 400:
                     text = await response.aread()
                     decoded = text.decode("utf-8", errors="replace")
+                    logger.error("Ollama streaming chat HTTP %s: %s", response.status_code, decoded[:300])
                     if "out of memory" in decoded.lower():
                         raise ProviderError(
                             "The model does not fit in available RAM.",
                             code="out_of_memory",
                         )
+                    if any(marker in decoded.lower() for marker in ("forcibly closed", "runner", "connection reset")):
+                        raise ProviderError("Ollama accepted the request but its model runner failed. Inspect the Ollama server log.", code="model_runner_failed")
                     raise ProviderError(
                         f"Ollama returned HTTP {response.status_code}.",
                         code=f"http_{response.status_code}",

@@ -20,7 +20,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Awaitable, Callable
 
 from pydantic import BaseModel
 
@@ -122,6 +122,7 @@ class ToolContext:
     session_factory: "async_sessionmaker[AsyncSession]"
     registry: "ToolRegistry"
     services: ToolServices = field(default_factory=ToolServices)
+    progress: Callable[[str, str], Awaitable[None]] | None = None
 
 
 class Tool(ABC):

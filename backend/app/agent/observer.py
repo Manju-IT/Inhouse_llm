@@ -75,11 +75,30 @@ def _roots_evidence(output: dict) -> list[Evidence]:
     ]
 
 
+def _search_evidence(output: dict) -> list[Evidence]:
+    return [item for row in output.get("results", []) if isinstance(row, dict) for item in _file_evidence(row)]
+
+
+def _window_evidence(output: dict) -> list[Evidence]:
+    window = output.get("window") or {}
+    if not output.get("verified") or not window.get("handle"):
+        return []
+    return [Evidence(kind=EvidenceKind.TOOL_OUTPUT, source=f"desktop:window:{window['handle']}",
+        label=window.get("title") or window.get("process_name") or "Verified window",
+        details={"process_id": window.get("process_id"), "activated": output.get("activated"),
+                 "text_chars": len(output.get("text") or ""), "truncated": output.get("truncated", False)})]
+
+
 _EXTRACTORS: dict[str, _Extractor] = {
+    "desktop.switch_named_window": _window_evidence,
+    "desktop.open_named_window": _window_evidence,
+    "desktop.read_window_text": _window_evidence,
+    "filesystem.search_files": _search_evidence,
     "filesystem.list_roots": _roots_evidence,
     "filesystem.list_directory": _directory_evidence,
     "filesystem.file_metadata": _file_evidence,
     "filesystem.open_file": _file_evidence,
+    "filesystem.open_containing_folder": _file_evidence,
     "browser.open_url": _url_evidence,
 }
 

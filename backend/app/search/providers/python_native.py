@@ -11,8 +11,9 @@ from the Knowledge page.
 from __future__ import annotations
 
 from typing import AsyncIterator
+from pathlib import PurePath
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...database.models import IndexedFile
@@ -23,6 +24,7 @@ from ..providers.base import (
     SearchProvider,
     filename_match_score,
     path_display,
+    tokenize,
 )
 
 
@@ -93,9 +95,11 @@ class PythonNativeProvider(SearchProvider):
             q = query.strip()
             if q:
                 # SQL-side narrowing: substring match on filename.
-                where_clauses.append(
-                    IndexedFile.filename.ilike(f"%{q}%")
-                )
+                tokens = tokenize(q)
+                if PurePath(q).suffix and not any(c in q for c in "*?"):
+                    where_clauses.append(func.lower(IndexedFile.filename) == q.lower())
+                elif tokens:
+                    where_clauses.extend(IndexedFile.filename.ilike(f"%{token}%") for token in tokens)
 
             stmt = stmt.where(and_(*where_clauses)).limit(scan_limit)
             # Prefer most recently modified as a coarse sort.
@@ -108,7 +112,7 @@ class PythonNativeProvider(SearchProvider):
             rows = list(result.scalars().all())
 
         emitted = 0
-        for row in rows:
+        for row in sorted(rows, key=lambda row: filename_match_score(q, row.filename, row.extension)[0], reverse=True):
             if cancel is not None and cancel.is_cancelled():
                 return
             if emitted >= limit:

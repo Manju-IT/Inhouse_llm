@@ -277,42 +277,20 @@ def show_window(hwnd: int, cmd: int) -> bool:
 
 
 def set_foreground_window(hwnd: int) -> bool:
-    """Bring ``hwnd`` to the foreground.
-
-    Uses the AttachThreadInput trick because Windows blocks
-    ``SetForegroundWindow`` from background processes. After the call we
-    verify that the window actually became the foreground window; if
-    not, the caller receives ``False`` rather than a false success.
-
-    Note: some windows (notably those belonging to elevated processes)
-    cannot be activated by a non-elevated caller. This is a Windows
-    security invariant — we surface it as a failure, not a bypass.
+    """Request foreground through the normal OS API and verify it.
+    
+    Do not attach input threads or work around OS foreground restrictions.
     """
     if not is_available() or hwnd <= 0:
         return False
+    if get_foreground_window() == hwnd:
+        return True
     try:
-        current_thread = win32api.GetCurrentThreadId()
-        target_thread, _ = win32process.GetWindowThreadProcessId(hwnd)
-        attached = False
-        if target_thread and target_thread != current_thread:
-            try:
-                win32process.AttachThreadInput(current_thread, target_thread, True)
-                attached = True
-            except Exception:
-                pass
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-            return int(win32gui.GetForegroundWindow() or 0) == int(hwnd)
-        finally:
-            if attached:
-                try:
-                    win32process.AttachThreadInput(
-                        current_thread, target_thread, False
-                    )
-                except Exception:
-                    pass
+        win32gui.SetForegroundWindow(hwnd)
     except Exception:
-        return False
+        # Windows may refuse the request; verify actual state regardless.
+        pass
+    return get_foreground_window() == hwnd
 
 
 def send_close(hwnd: int) -> bool:

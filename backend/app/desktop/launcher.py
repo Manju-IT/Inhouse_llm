@@ -50,6 +50,24 @@ class Launcher:
         self.settings = settings
         self.discovery = discovery
 
+    def launch_builtin(self, name: str) -> tuple[int, str]:
+        """Launch only explicitly supported Windows system executables (no PATH or shell)."""
+        allowed = {"notepad": "notepad.exe", "calculator": "calc.exe"}
+        basename = allowed.get(name.casefold())
+        if os.name != "nt" or basename is None:
+            raise DesktopNotAvailableError("This built-in launch requires Windows and a supported application.")
+        import win32api
+        path = Path(win32api.GetSystemDirectory()) / basename
+        if not path.is_file():
+            raise DesktopActionError(f"Windows system application {basename} was not found.", code="app_not_found")
+        try:
+            from .safety import assert_action_live
+            assert_action_live()
+            proc = subprocess.Popen([str(path)], shell=False, close_fds=True)
+        except OSError as exc:
+            raise DesktopActionError(f"Could not launch {name}: {exc}", code="launch_failed") from exc
+        return int(proc.pid), basename
+
     # --- Installed applications ---------------------------------------
 
     def launch_installed(self, app_id: str) -> tuple[int, str]:
@@ -78,6 +96,8 @@ class Launcher:
 
         basename = Path(target).name
         try:
+            from .safety import assert_action_live
+            assert_action_live()
             if target.lower().endswith(".lnk"):
                 os.startfile(target)  # type: ignore[attr-defined]
                 return 0, "shortcut"
@@ -90,6 +110,7 @@ class Launcher:
                 except ValueError:
                     pass
             cwd = app.working_directory if app.working_directory else None
+            assert_action_live()
             proc = subprocess.Popen(  # noqa: S603 - controlled argv
                 argv,
                 cwd=cwd,

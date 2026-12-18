@@ -17,7 +17,7 @@ Write-Host "Starting backend in a new window..."
 Start-Process powershell -ArgumentList @(
     "-NoExit",
     "-ExecutionPolicy", "Bypass",
-    "-File", (Join-Path $ScriptsDir "run-backend.ps1")
+    "-File", ('"{0}"' -f (Join-Path $ScriptsDir "run-backend.ps1"))
 )
 
 Start-Sleep -Seconds 3
@@ -26,7 +26,7 @@ Write-Host "Starting frontend in a new window..."
 Start-Process powershell -ArgumentList @(
     "-NoExit",
     "-ExecutionPolicy", "Bypass",
-    "-File", (Join-Path $ScriptsDir "run-frontend.ps1")
+    "-File", ('"{0}"' -f (Join-Path $ScriptsDir "run-frontend.ps1"))
 )
 
 Write-Host ""

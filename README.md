@@ -8,7 +8,7 @@ browser operations, and reports verified results with evidence.
 
 ## Status
 
-Phase 1 — Foundation and Application Infrastructure.
+Phase 7I — accumulated Phase 1–7 source with composed desktop workflows, verified foreground binding, generic app discovery and streamed local model planning. Native Windows and connected-account operations require local testing. See [upgrade and diagnostics](docs/PHASE_7I.md).
 
 ## Requirements
 

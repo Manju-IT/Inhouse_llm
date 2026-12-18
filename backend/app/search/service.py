@@ -37,7 +37,10 @@ from ..schemas.search import (
     SearchResults,
     SearchSnippet,
 )
-from .filename import search_filename
+from .live import search_live
+from pathlib import Path
+from ..database.models import SearchRoot
+from ..security.paths import is_under_any, is_within
 from .full_text import ContentHit, search_content
 from .hybrid import FusedResult, fuse
 from .providers.base import SearchCancelToken, SearchFilters
@@ -100,9 +103,18 @@ class SearchService:
         limit = min(max(1, request.limit), self.settings.search_max_limit)
         # Internal candidate pool is larger than the page size to allow
         # scoring and fusion before pagination.
-        candidate_limit = max(limit * 4, limit)
+        candidate_limit = max((limit + request.offset) * 4, limit)
+        candidate_limit = min(candidate_limit, 5000)
+        coverage_complete = False
+        warnings = []
+        async with self.session_factory() as session:
+            stmt = select(SearchRoot).where(SearchRoot.enabled.is_(True))
+            if filters.search_root_ids is not None:
+                stmt = stmt.where(SearchRoot.id.in_(filters.search_root_ids))
+            roots = [r for r in (await session.execute(stmt)).scalars().all() if is_under_any(Path(r.path), self.settings.approved_roots)]
+        if not roots:
+            warnings.append("No enabled approved search roots. Add folders in Knowledge Index.")
 
-        provider = self.registry.select()
 
         filename_hits = []
         content_hits: list[ContentHit] = []
@@ -110,13 +122,12 @@ class SearchService:
 
         async with self.session_factory() as session:
             if mode in (SearchMode.FILENAME, SearchMode.MIXED):
-                filename_hits = await search_filename(
-                    query=request.query,
-                    filters=filters,
-                    limit=candidate_limit,
-                    registry=self.registry,
-                    cancel=cancel,
+                filename_hits, coverage_complete, live_warnings = await search_live(
+                    roots, self.settings.approved_roots, request.query, filters,
+                    candidate_limit, self.settings.search_max_filename_scan, cancel,
                 )
+                warnings.extend(live_warnings)
+                coverage_complete = coverage_complete and bool(roots)
             if mode in (SearchMode.CONTENT, SearchMode.MIXED):
                 content_hits = await search_content(
                     session=session,
@@ -154,7 +165,18 @@ class SearchService:
         if semantic.used and semantic.hits:
             fused = self._apply_semantic(fused, semantic.hits, context)
 
+        # Verify actual paths and enabled search roots before exposing results.
+        def allowed(result):
+            try:
+                path = Path(result.path).resolve(strict=True)
+                return path.is_file() and is_under_any(path, self.settings.approved_roots) and any(is_within(path, Path(root.path)) and (root.recursive or path.parent == Path(root.path).resolve()) for root in roots)
+            except (OSError, RuntimeError, ValueError):
+                return False
+        fused = [result for result in fused if allowed(result)]
         # Pagination
+        if len(fused) >= self.settings.search_max_limit or len(fused) >= candidate_limit:
+            coverage_complete = False
+            warnings.append("Result pool may be truncated.")
         total = len(fused)
         page = fused[request.offset : request.offset + limit]
 
@@ -172,7 +194,10 @@ class SearchService:
             total=total,
             offset=request.offset,
             limit=limit,
-            provider=provider.name,
+            provider="live" if mode in (SearchMode.FILENAME, SearchMode.MIXED) else "fts5",
+            coverage_complete=coverage_complete if mode == SearchMode.FILENAME else False,
+            warnings=warnings,
+            roots_searched=[r.path for r in roots],
             semantic_used=semantic.used,
             results=[
                 SearchResult(
@@ -221,7 +246,7 @@ class SearchService:
             ),
             search_root_ids=(
                 tuple(request.search_root_ids)
-                if request.search_root_ids else None
+                if request.search_root_ids is not None else None
             ),
             modified_after=request.modified_after,
             modified_before=request.modified_before,
@@ -234,6 +259,8 @@ class SearchService:
     # ------------------------------------------------------------------
 
     def _semantic_enabled(self, request: SearchRequest) -> bool:
+        if request.mode == SearchMode.FILENAME:
+            return False
         if request.enable_semantic is not None:
             return request.enable_semantic and self.settings.enable_semantic_search
         return self.settings.enable_semantic_search
@@ -370,6 +397,7 @@ class SearchService:
                 row = None
             if row is None:
                 continue
+            result.indexed = True
             # Build a snippet from the first chunk of the file. Bounded
             # by snippet_chars.
             from ..database.models import FileChunk  # local import

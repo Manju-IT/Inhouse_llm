@@ -10,6 +10,7 @@ when individual subsystems are missing.
 from __future__ import annotations
 
 from ..registry import ToolRegistry
+from .compound import CompoundDesktopTool
 from .discovery import ListInstalledAppsTool, ListRunningAppsTool
 from .fallback import MouseClickTool, TypeTextTool
 from .interaction import (
@@ -25,9 +26,11 @@ from .interaction import (
 )
 from .launcher import (
     LaunchAppTool,
+    LaunchNamedAppTool,
     LaunchExecutableTool,
     OpenPathTool,
 )
+from .named import SwitchNamedWindowTool, ReadWindowTextTool, OpenNamedWindowTool
 from .misc import (
     ClipboardReadTool,
     ClipboardWriteTool,
@@ -45,9 +48,14 @@ from .windows import (
 
 
 _DESKTOP_TOOLS = (
+    CompoundDesktopTool,
+    SwitchNamedWindowTool,
+    OpenNamedWindowTool,
+    ReadWindowTextTool,
     ListInstalledAppsTool,
     ListRunningAppsTool,
     LaunchAppTool,
+    LaunchNamedAppTool,
     LaunchExecutableTool,
     OpenPathTool,
     ListWindowsTool,
@@ -87,6 +95,9 @@ def register_desktop_tools(registry: ToolRegistry) -> int:
 
 __all__ = [
     "register_desktop_tools",
+    "SwitchNamedWindowTool",
+    "OpenNamedWindowTool",
+    "ReadWindowTextTool",
     "ListInstalledAppsTool",
     "ListRunningAppsTool",
     "LaunchAppTool",

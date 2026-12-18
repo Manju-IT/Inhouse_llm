@@ -161,3 +161,13 @@ __all__ = [
     "filter_protected_windows",
     "is_protected_title",
 ]
+
+# In a worker, a cancelled waiter cannot interrupt Windows/COM. Check the
+# cancellation flag and emergency stop immediately before specialized writes.
+from contextvars import ContextVar
+_action_guard: ContextVar = ContextVar("desktop_action_guard", default=None)
+
+def assert_action_live() -> None:
+    guard = _action_guard.get()
+    if guard is not None:
+        guard()

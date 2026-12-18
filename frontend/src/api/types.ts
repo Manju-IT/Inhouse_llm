@@ -1,9 +1,13 @@
 // --- Phase 1 types -----------------------------------------------------
 
 export interface HealthResponse {
+  task_runner_active?: boolean;
   status: string;
   name: string;
   version: string;
+  agent_build?: string;
+  desktop_enabled?: boolean;
+  desktop_manager_initialized?: boolean;
   environment: string;
   started_at: string;
   uptime_seconds: number;
@@ -364,6 +368,7 @@ export interface ExecutionStepDetailList {
 }
 
 export type TaskEventKind =
+  | "execution.phase"
   | "task.started"
   | "plan.created" | "plan.revised"
   | "step.started"
@@ -511,6 +516,9 @@ export interface SearchResults {
   limit: number;
   provider: string;
   semantic_used: boolean;
+  coverage_complete?: boolean;
+  warnings?: string[];
+  roots_searched?: string[];
   results: SearchResult[];
 }
 
@@ -999,3 +1007,11 @@ export interface DownloadResult {
   extraction_error: string | null;
   deduped: boolean;
 }
+// Request types mirror the backend's browser and inference schemas.
+export interface CancelResponse { cancelled: boolean; request_id: string; }
+export interface NavigateRequest { tab_id: string; url: string; wait_until?: string | null; }
+export interface ClickRequest { tab_id: string; observation_id: string; element_index: number; }
+export interface FillRequest extends ClickRequest { value: string; }
+export interface SelectRequest extends ClickRequest { value: string; }
+export interface PressKeyRequest { tab_id: string; key: string; }
+export interface ScrollRequest { tab_id: string; direction?: string; amount_px?: number; }

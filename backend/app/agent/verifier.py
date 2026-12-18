@@ -35,6 +35,13 @@ def _tool_success_predicate(
     data = observation.data or {}
     tool_id = tool_cls.id
 
+    if tool_id == "desktop.read_window_text":
+        return bool(data.get("verified") and data.get("text")), str(data.get("message") or "No accessible text verified.")
+    if tool_id in {"desktop.switch_named_window", "desktop.open_named_window"}:
+        return bool(data.get("verified") and data.get("activated")), str(data.get("message") or "Window activation not verified.")
+    if tool_id == "desktop.compound_action":
+        return bool(data.get("verified")), str(data.get("message") or "Desktop action not verified.")
+
     if tool_id == "filesystem.open_file":
         if not data.get("opened"):
             return False, "The OS did not confirm the file was opened."

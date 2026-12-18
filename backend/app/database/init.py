@@ -38,6 +38,7 @@ def _alembic_config(settings: Settings) -> Config:
         )
 
     cfg = Config(str(alembic_ini))
+    cfg.attributes["preserve_app_logging"] = True
     cfg.set_main_option("script_location", str(backend_root / "alembic"))
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{settings.database_path}")
     return cfg

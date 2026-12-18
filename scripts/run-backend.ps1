@@ -36,6 +36,13 @@ if (Test-Path $envFile) {
     }
 }
 
+# An older backend must not silently occupy the configured port.
+$listener = Get-NetTCPConnection -State Listen -LocalPort ([int]$BackendPort) -ErrorAction SilentlyContinue
+if ($listener) {
+    $owners = ($listener | Select-Object -ExpandProperty OwningProcess -Unique) -join ", "
+    throw "Port $BackendPort is already listening (PID $owners). Stop the existing PersonalOS backend with Ctrl+C before restarting. No process was terminated."
+}
+
 # --- Record PID for stop-all.ps1 ----------------------------------------
 $PID | Out-File -FilePath $PidFile -Encoding ASCII -NoNewline
 
