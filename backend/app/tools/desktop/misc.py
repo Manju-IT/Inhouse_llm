@@ -8,7 +8,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...database.enums import RiskLevel
-from ..base import SideEffectKind, Tool, ToolContext
+from ..base import SideEffectKind, Tool, ToolContext, ToolPermanentError
 from ._helpers import (
     check_desktop_available,
     iso,
@@ -27,8 +27,7 @@ class _ScreenshotInput(BaseModel):
         default=None,
         ge=1,
         description=(
-            "When provided, capture this window's frame. Omit (or set "
-            "full_screen=true) to capture the primary monitor."
+            "When provided, capture this unobscured foreground window. For an explicit primary-monitor capture, set full_screen=true."
         ),
     )
     full_screen: bool = False
@@ -47,10 +46,7 @@ class ScreenshotTool(Tool):
     id = "desktop.screenshot"
     name = "Capture a desktop screenshot"
     description = (
-        "Capture either a window (when window_handle is given) or the "
-        "primary monitor. Returns base64-encoded PNG. Payloads above "
-        "PERSONALOS_DESKTOP_SCREENSHOT_MAX_BYTES are truncated and "
-        "flagged."
+        "Capture an unobscured foreground window or explicitly selected primary monitor. Returns a complete PNG or a clear size-limit error. Use read_window_text mode=ocr for text without persisting image bytes."
     )
     category = "desktop"
     risk = RiskLevel.READ_ONLY
@@ -76,6 +72,8 @@ class ScreenshotTool(Tool):
         self, arguments: _ScreenshotInput, context: ToolContext
     ) -> _ScreenshotOutput:
         mgr = require_manager(context)
+        if (arguments.window_handle is None) == (not arguments.full_screen):
+            raise ToolPermanentError("Choose exactly one: window_handle or full_screen=true.", code="invalid_capture_scope")
         try:
             if arguments.window_handle is not None and not arguments.full_screen:
                 captured = await mgr.capture_window(arguments.window_handle)

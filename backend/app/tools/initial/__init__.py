@@ -14,6 +14,8 @@ from ..documents import register_document_tools
 from ..filesystem import register_filesystem_tools
 from ..integrations import register_integration_tools
 from ..registry import ToolRegistry
+from ..federated import FederatedSearchTool
+from ..integrations.discover import DiscoverAttachmentsTool
 from .filesystem import (
     FileMetadataTool,
     ListApprovedRootsTool,
@@ -25,6 +27,8 @@ from .urls import OpenUrlTool
 
 
 _INITIAL_TOOLS = (
+    FederatedSearchTool,
+    DiscoverAttachmentsTool,
     SystemDateTimeTool,
     SystemInfoTool,
     ListToolsTool,

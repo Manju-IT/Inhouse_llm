@@ -162,15 +162,16 @@ class ActivateWindowTool(Tool):
     id = "desktop.activate_window"
     name = "Activate (bring to front) a window"
     description = (
-        "Bring the given window to the foreground. Fails if the window "
+        "Bring the given window to the foreground. If Windows declines, wait for a verified user-assisted focus handoff. Fails if the window "
         "belongs to an elevated process that this non-elevated caller "
         "cannot activate — the user must activate it manually. Protected "
         "windows (UAC, Windows Security) are always rejected."
     )
     category = "desktop"
     risk = RiskLevel.LOCAL_REVERSIBLE
-    side_effects = SideEffectKind.NONE
-    timeout_seconds = 10.0
+    side_effects = SideEffectKind.LOCAL_WRITE
+    retry_safe = False
+    timeout_seconds = 80.0
     input_schema = _WindowHandleInput  # type: ignore[assignment]
     output_schema = _ActivateOutput  # type: ignore[assignment]
 

@@ -13,8 +13,8 @@ export function StatusIndicator() {
     label = "Backend offline";
     dot = "bg-danger";
   } else {
-    const updated = data.agent_build === "phase7I-20261216";
-    label = updated ? "Local · Phase 7I" : `Local · v${data.version} (older backend)`;
+    const updated = data.agent_build === "phase12-composed-mail-20261218";
+    label = updated ? "Local · Phase 12" : `Local · v${data.version} (older backend)`;
     dot = updated ? "bg-success" : "bg-warning";
     if (data.task_runner_active === false) {
       label = "Backend online · agent worker stopped";

@@ -4,7 +4,7 @@
     Installs backend Python dependencies and frontend Node dependencies.
 
 .DESCRIPTION
-    The Python virtual environment must already exist (run setup.ps1).
+    The Python virtual environment must already exist (create it manually or use optional setup.ps1).
     `npm install` is invoked in the frontend directory. No global installs
     are performed.
 #>
@@ -16,7 +16,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 # --- Backend -------------------------------------------------------------
 $venvPython = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $venvPython)) {
-    throw "Python virtual environment not found at $venvPython. Run scripts\setup.ps1 first."
+    throw "Python virtual environment not found at $venvPython. Create backend\.venv and install the backend dependencies manually, or use optional setup.ps1."
 }
 
 Write-Host "Upgrading pip..."

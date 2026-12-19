@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..deps import get_db, get_event_bus, require_session_token
 from ...agent.events import AgentEventWriter, EventBus
+from ...agent.contracts import compute_invocation_fingerprint
 from ...database.enums import ApprovalStatus, TaskEventKind, TaskStatus
 from ...database.models import Approval, Task
 from ...database.repositories import TaskRepository
@@ -43,17 +44,20 @@ def _check_fingerprint_intact(approval: Approval) -> None:
     time. This is a second-line check at the API boundary: if the
     persisted approval lost its fingerprint (unexpected), fail closed.
     """
-    if not approval.invocation_fingerprint:
+    payload = approval.payload or {}
+    tool_id, arguments = payload.get("tool_id"), payload.get("arguments")
+    if (not approval.invocation_fingerprint or not isinstance(tool_id,str) or not isinstance(arguments,dict)
+            or approval.invocation_fingerprint != compute_invocation_fingerprint(tool_id,arguments)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Approval is missing an invocation fingerprint.",
+            detail="Approval payload does not match its invocation fingerprint.",
         )
 
 
 def _check_not_expired(approval: Approval) -> None:
     if approval.expires_at is None:
         return
-    if approval.expires_at < datetime.now(timezone.utc):
+    if (approval.expires_at if approval.expires_at.tzinfo else approval.expires_at.replace(tzinfo=timezone.utc)) <= datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Approval has expired.",

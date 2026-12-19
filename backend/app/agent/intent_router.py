@@ -45,7 +45,7 @@ def desktop_plan(instruction: str) -> AgentPlanDraft | None:
             args = {"application":"Calculator", "text":m[1]+op+m[3]}
     if args:
         return AgentPlanDraft(rationale="Bounded desktop workflow; no model required.", steps=[PlanStep(step_id="desktop_compound", step_index=0, kind=PlanStepKind.TOOL_CALL, description="Launch and interact with verified application window.", tool_id="desktop.compound_action", tool_input=args)])
-    return compose_desktop_plan(raw)
+    return semantic_action_plan(raw) or compose_desktop_plan(raw)
 
 
 # The supported grammar is deliberately compositional: validate the *entire*
@@ -56,6 +56,8 @@ _APP_ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
 _RESERVED = re.compile(r"\b(?:and|then|or|with|in|from|using|after|before|while|if|except|without|not|but|to|read|write|type|click|delete|send|search|download|summarize|calculate|install|uninstall|update|run|command|script|file|files|folder|directory|document|resume|spreadsheet|photo|website|gmail|outlook|email|https?)\b", re.I)
 _ACTIVE_READ = r"(?:read|show(?: me)?) (?:the )?(?:text|contents?)(?: (?:displayed|shown|visible))? (?:in|on|from) (?:the )?(?:active|current|foreground) window"
 _OWN_READ = r"(?:read|show(?: me)?) (?:its |the )?(?:text|contents?)(?: (?:displayed|shown|visible))?(?: (?:in|on|from) (?:that|the) window)?"
+_ACTIVE_OCR = r"(?:ocr|scan|inspect visually) (?:the )?(?:active|current|foreground) window|(?:read|show(?: me)?) (?:the )?(?:visible |screen )?text (?:in|on|from) (?:the )?(?:active|current|foreground) window (?:using|with) ocr"
+_OWN_OCR = r"(?:ocr|scan) (?:its |the )?(?:text|window)|(?:read|show(?: me)?) (?:its |the )?(?:visible |screen )?text (?:using|with) ocr|inspect (?:it|its window) visually"
 _SIMPLE_ROUTES = {
     "show running applications": ("desktop.list_running_apps", {}),
     "list running applications": ("desktop.list_running_apps", {}),
@@ -129,6 +131,24 @@ def compose_desktop_plan(instruction: str) -> AgentPlanDraft | None:
                  "Open or activate the requested application and verify its window." if opening else "Resolve and verify the existing window.")
             target_name = name
             continue
+        if re.fullmatch(r"(?:list|inspect|show) (?:the |its )?controls(?: in (?:the )?(?:active|current|foreground) window)?", clause):
+            if target_step:
+                add("desktop.inspect_controls", {}, "List accessible control labels in the verified window.", rationale=f"bind_verified_window:{target_step}")
+            elif "window" in clause:
+                add("desktop.inspect_controls", {}, "List accessible control labels in the foreground window.")
+            else:
+                return None
+            continue
+        if re.fullmatch(_ACTIVE_OCR, clause) or re.fullmatch(_OWN_OCR, clause):
+            if target_step:
+                add("desktop.read_window_text", {"expected_name": target_name, "mode": "ocr", "region": "window" if re.search(r"\b(?:scan|inspect|window)\b", clause) else "auto"},
+                    "Recognize visible text from the previously verified window, locally.",
+                    rationale=f"bind_verified_window:{target_step}")
+            elif re.fullmatch(_ACTIVE_OCR, clause):
+                add("desktop.read_window_text", {"mode": "ocr", "region": "window"}, "Recognize text in the active window, locally.")
+            else:
+                return None
+            continue
         if re.fullmatch(_ACTIVE_READ, clause) or re.fullmatch(_OWN_READ, clause):
             # "its text" needs a known antecedent; bare "read text" alone is
             # ambiguous. Explicit foreground text requires no antecedent.
@@ -145,3 +165,50 @@ def compose_desktop_plan(instruction: str) -> AgentPlanDraft | None:
     if not steps:
         return None
     return AgentPlanDraft(rationale="Composed desktop workflow; no model required.", steps=steps)
+
+
+def semantic_action_plan(instruction: str) -> AgentPlanDraft | None:
+    """Cover generic explicit control actions without per-app mappings."""
+    raw = instruction.strip()
+    if len(raw) > 2500 or "\n" in raw or "\r" in raw:
+        return None
+    match = re.fullmatch(r'(open|launch|start|switch to|activate|focus(?: on)?)\s+([^"“”]+?)\s+(?:and(?: then)?|then)\s+(.+)', raw, re.I)
+    steps = []
+    if match:
+        opening = match[1].casefold() in {"open", "launch", "start"}
+        name = _app_name(match[2].casefold(), opening=opening)
+        if not name:
+            return None
+        steps.append(PlanStep(step_id="action_window",step_index=0,kind=PlanStepKind.TOOL_CALL,
+            tool_id="desktop.open_named_window" if opening else "desktop.switch_named_window",
+            tool_input={"name":name}, description="Resolve the requested window and verify its identity."))
+        raw = match[3]
+    else:
+        active = re.fullmatch(r'(.+?)\s+in\s+(?:the\s+)?(?:active|current|foreground) window[.!?]?',raw,re.I)
+        if not active:
+            return None
+        raw = active[1]
+    visual = re.fullmatch(r'(?:visually click|visual click|click visually)\s+["“]([^"”]+)["”][.!?]?',raw,re.I)
+    visual = visual or re.fullmatch(r'click\s+["“]([^"”]+)["”]\s+(?:visually|using OCR|with OCR)[.!?]?',raw,re.I)
+    action = re.fullmatch(r'(click|select|expand|collapse)\s+["“]([^"”]+)["”][.!?]?',raw,re.I)
+    if visual:
+        args = {"action":"click","label":visual[1],"strategy":"visual"}
+    elif action:
+        args = {"action":action[1].casefold(),"label":action[2]}
+    else:
+        value = re.fullmatch(r'set\s+["“]([^"”]+)["”]\s+to\s+["“]([^"”]*)["”][.!?]?',raw,re.I)
+        if not value:
+            return None
+        args = {"action":"set_text","label":value[1],"text":value[2]}
+    if len(args["label"]) > 200 or not args["label"].strip() or len(args.get("text","")) > 2000:
+        return None
+    steps.append(PlanStep(step_id="action_preview",step_index=len(steps),kind=PlanStepKind.TOOL_CALL,
+        tool_id="desktop.prepare_action",tool_input=args,
+        description="Preview an exact accessible control or guarded visual label; no input sent.",
+        depends_on=["action_window"] if steps else [],
+        rationale="bind_verified_window:action_window" if steps else None))
+    steps.append(PlanStep(step_id="action_execute",step_index=len(steps),kind=PlanStepKind.TOOL_CALL,
+        tool_id="desktop.execute_prepared_action",tool_input={"proposal_id":"$prepared_action"},
+        description="Execute the exact prepared action only after approval.",
+        depends_on=["action_preview"],rationale="bind_prepared_action:action_preview"))
+    return AgentPlanDraft(rationale="Composed desktop action; preview and approval required.",steps=steps)

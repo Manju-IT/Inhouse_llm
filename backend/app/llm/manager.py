@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 class LLMManager:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._planner_cooldown = {}
         self._client: httpx.AsyncClient | None = None
         self._providers: dict[str, OllamaProvider] = {}
         self._semaphores: dict[str, ProviderSemaphore] = {}
@@ -250,7 +252,17 @@ class LLMManager:
             # Agent requests need live generation diagnostics. Ordinary chat
             # and other API clients retain their existing response behavior.
             if progress and request.response_mode in {"json", "json_schema"} and not request.tools:
-                result = await provider.chat_planner(request, progress=progress)
+                key = (provider_id, request.model)
+                if self._planner_cooldown.get(key, 0) > time.monotonic():
+                    raise ProviderError("Model temporarily cooling down after a runner failure. Direct tools remain available.", code="model_cooldown")
+                request = request.model_copy(update={"context_length": self._settings.ollama_agent_context, "keep_alive": self._settings.ollama_agent_keep_alive})
+                try:
+                    result = await provider.chat_planner(request, progress=progress)
+                except ProviderError as exc:
+                    if exc.code in {"model_runner_failed", "planner_stream_timeout", "provider_timeout"}:
+                        self._planner_cooldown[key] = time.monotonic() + 60
+                    raise
+                self._planner_cooldown.pop(key, None)
             else:
                 result = await provider.chat(request)
             if progress:

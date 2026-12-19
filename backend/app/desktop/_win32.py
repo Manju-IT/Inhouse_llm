@@ -69,15 +69,15 @@ def ensure_dpi_aware() -> None:
 
     # Per-monitor v2 (Windows 10 1703+).
     try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
-        return
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
     except (AttributeError, OSError):
         pass
 
     # Per-monitor v1 (Windows 8.1+).
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
     except (AttributeError, OSError):
         pass
 
@@ -339,5 +339,42 @@ def process_name_for_pid(pid: int) -> str | None:
         proc = psutil.Process(pid)
         name = proc.name()
         return str(name) if name else None
+    except Exception:
+        return None
+
+def visible_windows_above(hwnd: int) -> list[tuple[int, tuple[int, int, int, int]]] | None:
+    """Return visible, non-minimized top-level windows above hwnd in Z order.
+
+    None means the bounds/Z-order could not be established. DWM cloaked
+    windows on another virtual desktop do not cover pixels.
+    """
+    if not is_available() or not is_window(hwnd):
+        return None
+    try:
+        above = []
+        visited = {hwnd}
+        current = hwnd
+        for _ in range(1000):
+            current = int(win32gui.GetWindow(current, win32con.GW_HWNDPREV) or 0)
+            if not current:
+                return above
+            if current in visited:
+                return None
+            visited.add(current)
+            if not is_window_visible(current) or is_window_iconic(current):
+                continue
+            cloaked = ctypes.wintypes.DWORD()
+            try:
+                hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                    ctypes.wintypes.HWND(current), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                if hr == 0 and cloaked.value:
+                    continue
+            except (AttributeError, OSError):
+                pass
+            bounds = get_extended_frame_bounds(current)
+            if bounds is None:
+                return None
+            above.append((current, bounds))
+        return None
     except Exception:
         return None

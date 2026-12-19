@@ -88,10 +88,6 @@ class PermissionService:
         matching_scope: str | None = None
         if decision != _default_for_risk(tool_cls.risk):
             # A policy matched and overrode the risk default.
-            for ctx in contexts:
-                from ..database.repositories import PermissionPolicyRepository  # local to avoid cycle
-
-                _ = PermissionPolicyRepository  # placeholder to keep imports clean
             matching_scope = await self._find_matching_scope(candidates)
 
         reason = (
@@ -187,8 +183,13 @@ class PermissionService:
         approval = result.scalar_one_or_none()
         if approval is None:
             return None
-        if approval.expires_at is not None and approval.expires_at < now:
-            return None
+        if approval.expires_at is not None:
+            # SQLite returns naive UTC even for DateTime(timezone=True).
+            expiry = approval.expires_at
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= now:
+                return None
         return approval
 
     async def expire_stale(self, *, limit: int = 200) -> int:

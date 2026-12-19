@@ -63,8 +63,13 @@ class BrowserObserveTool(Tool):
         self, arguments: _ObserveInput, context: ToolContext
     ) -> PageObservation:
         mgr = require_running(context)
+        if arguments.tab_id is None:
+            await mgr.sync_active_tab()
         tab_id = resolve_tab_id(mgr, arguments.tab_id)
-        return await mgr.observe(tab_id)
+        try:
+            return await mgr.observe(tab_id)
+        except Exception as exc:
+            raise ToolPermanentError(str(exc)[:500], code="observation_failed") from exc
 
 
 # --- browser.find_elements --------------------------------------------
@@ -152,6 +157,7 @@ class _ReadTextInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tab_id: str | None = Field(default=None, max_length=64)
+    text_limit: int = Field(default=5000, ge=200, le=50000)
 
 
 class _ReadTextOutput(BaseModel):
@@ -193,8 +199,10 @@ class BrowserReadTextTool(Tool):
         self, arguments: _ReadTextInput, context: ToolContext
     ) -> _ReadTextOutput:
         mgr = require_running(context)
+        if arguments.tab_id is None:
+            await mgr.sync_active_tab()
         tab_id = resolve_tab_id(mgr, arguments.tab_id)
-        observation = await mgr.observe(tab_id)
+        observation = await mgr.observe(tab_id, text_limit=arguments.text_limit)
         return _ReadTextOutput(
             tab_id=tab_id,
             observation_id=observation.observation_id,

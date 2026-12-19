@@ -37,7 +37,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from .urls import validate_url as _validate_url
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -84,9 +84,6 @@ except ImportError:  # pragma: no cover - graceful degradation
     PlaywrightTimeoutError = Exception  # type: ignore[assignment]
     async_playwright = None  # type: ignore[assignment]
     _PLAYWRIGHT_AVAILABLE = False
-
-
-_HTTP_SCHEMES = frozenset({"http", "https"})
 
 
 class BrowserUnavailableError(Exception):
@@ -145,6 +142,8 @@ class BrowserSessionManager:
 
         self._probe: _ProbeResult | None = None
         self._lock = asyncio.Lock()
+        self._ensure_lock = asyncio.Lock()
+        self._context_closed = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -179,7 +178,7 @@ class BrowserSessionManager:
 
     async def probe(self) -> _ProbeResult:
         """One-time lightweight launch to verify Playwright + binary."""
-        if self._probe is not None:
+        if self._probe is not None and self._probe.available:
             return self._probe
 
         if not _PLAYWRIGHT_AVAILABLE:
@@ -256,7 +255,11 @@ class BrowserSessionManager:
         label: str | None = None,
         profile_name: str = "default",
     ) -> BrowserSession:
+        if initial_url is not None:
+            _validate_url(initial_url)
         async with self._lock:
+            if self._context is not None and not self.is_running():
+                await self._close_locked(reason="browser_disconnected")
             if self._context is not None:
                 raise BrowserAlreadyRunningError(
                     "A browser session is already running. Close it first."
@@ -298,8 +301,10 @@ class BrowserSessionManager:
                 ) from exc
 
             # Attach context-level handlers.
+            self._context_closed = False
+            current_context = self._context
+            self._context.on("close", lambda *_: self._mark_context_closed(current_context))
             self._context.on("page", self._on_new_page)
-            self._context.on("download", self._on_download)
 
             # Register existing pages (usually one about:blank).
             for page in list(self._context.pages):
@@ -326,11 +331,15 @@ class BrowserSessionManager:
                 exit_reason=None,
                 initial_url=initial_url,
             )
-            async with self.session_factory() as session:
-                session.add(row)
-                await session.commit()
-                await session.refresh(row)
-            self._session_row_id = row.id
+            try:
+                async with self.session_factory() as session:
+                    session.add(row)
+                    await session.commit()
+                    await session.refresh(row)
+                self._session_row_id = row.id
+            except Exception:
+                await self._close_locked(reason="launch_audit_failed")
+                raise
 
             logger.info(
                 "browser.launched",
@@ -354,71 +363,143 @@ class BrowserSessionManager:
 
     async def close(self, *, reason: str = "user_requested") -> None:
         async with self._lock:
-            if self._context is None and self._playwright is None:
-                return
+            await self._close_locked(reason=reason)
 
-            public_id = self._session_public_id
-            row_id = self._session_row_id
+    async def _close_locked(self, *, reason: str) -> None:
+        if self._context is None and self._playwright is None:
+            return
 
-            context = self._context
-            self._context = None
-            if context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    logger.exception("browser.context_close_failed")
+        public_id = self._session_public_id
+        row_id = self._session_row_id
 
-            await self._safe_stop_playwright()
+        context = self._context
+        self._context = None
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                logger.exception("browser.context_close_failed")
 
-            self._pages.clear()
-            self._tabs.clear()
-            self._active_tab_id = None
-            self.registry = ObservationRegistry()
-            self.downloads.clear()
-            self._session_public_id = None
-            self._session_row_id = None
-            self._last_activity_bump = None
+        await self._safe_stop_playwright()
 
-            if row_id is not None:
-                try:
-                    async with self.session_factory() as session:
-                        row = await session.get(BrowserSession, row_id)
-                        if row is not None:
-                            row.closed_at = datetime.now(timezone.utc)
-                            row.exit_reason = reason
-                            await session.commit()
-                except Exception:
-                    logger.exception("browser.audit_close_failed")
+        self._pages.clear()
+        self._tabs.clear()
+        self._active_tab_id = None
+        self.registry = ObservationRegistry()
+        self.downloads.clear()
+        self._session_public_id = None
+        self._session_row_id = None
+        self._last_activity_bump = None
 
-            logger.info(
-                "browser.closed",
-                extra={"public_id": public_id, "reason": reason},
-            )
+        if row_id is not None:
+            try:
+                async with self.session_factory() as session:
+                    row = await session.get(BrowserSession, row_id)
+                    if row is not None:
+                        row.closed_at = datetime.now(timezone.utc)
+                        row.exit_reason = reason
+                        await session.commit()
+            except Exception:
+                logger.exception("browser.audit_close_failed")
+
+        logger.info(
+            "browser.closed",
+            extra={"public_id": public_id, "reason": reason},
+        )
+
+    def _mark_context_closed(self, context) -> None:
+        if context is self._context:
+            self._context_closed = True
+            for page in list(self._pages.values()):
+                self._unregister_page(page)
 
     def is_running(self) -> bool:
-        return self._context is not None
+        if self._context is None or self._context_closed:
+            return False
+        try:
+            browser = self._context.browser
+            return browser is None or bool(browser.is_connected())
+        except Exception:
+            return False
+
+    async def ensure_running(self) -> None:
+        """Only explicit new navigation may restart a closed browser."""
+        async with self._ensure_lock:
+            if not self.is_running():
+                try:
+                    await self.launch()
+                except BrowserAlreadyRunningError:
+                    if not self.is_running():
+                        raise
 
     def session_public_id(self) -> str | None:
-        return self._session_public_id
+        return self._session_public_id if self.is_running() else None
 
     def active_tab_id(self) -> str | None:
-        return self._active_tab_id
+        self.list_tabs()
+        return self._active_tab_id if self.is_running() else None
 
     # ------------------------------------------------------------------
     # Tabs
     # ------------------------------------------------------------------
 
     def list_tabs(self) -> list[TabInfo]:
+        if not self.is_running():
+            return []
+        for tid, page in list(self._pages.items()):
+            if page.is_closed():
+                self._unregister_page(page)
+            else:
+                url = _safe_url(page)
+                if self._tabs[tid].url != url:
+                    self._tabs[tid].title = ""
+                    self._tabs[tid].last_observation_id = None
+                    self.registry.invalidate_tab(tid)
+                self._tabs[tid].url = url
         return list(self._tabs.values())
 
+    async def refresh_tabs(self) -> list[TabInfo]:
+        tabs = self.list_tabs()
+        async def refresh(info):
+            try:
+                info.title = (await asyncio.wait_for(self.get_page(info.tab_id).title(), 2.0))[:500]
+            except Exception:
+                pass
+        await asyncio.gather(*(refresh(tab) for tab in tabs))
+        return self.list_tabs()
+
+    async def sync_active_tab(self) -> str | None:
+        """Prefer the uniquely focused tab in the dedicated browser.
+
+        When the browser is backgrounded, keep the last managed active tab;
+        never claim to read another application's browser window.
+        """
+        tabs = self.list_tabs()
+        async def focused(info):
+            try:
+                return info.tab_id if await asyncio.wait_for(
+                    self.get_page(info.tab_id).evaluate(
+                        "document.visibilityState === 'visible' && document.hasFocus()"
+                    ), 1.0
+                ) else None
+            except Exception:
+                return None
+        matches = [tid for tid in await asyncio.gather(*(focused(t) for t in tabs)) if tid]
+        if len(matches) == 1:
+            self.set_active_tab(matches[0])
+        return self.active_tab_id()
+
     def get_page(self, tab_id: str) -> Page:
+        if not self.is_running():
+            raise BrowserNotRunningError("Browser closed. Open a URL to start a new session.")
+        self.list_tabs()
         page = self._pages.get(tab_id)
         if page is None:
-            raise BrowserNotRunningError(f"Unknown tab: {tab_id}")
+            raise BrowserNotRunningError(f"Tab {tab_id} is closed or unknown.")
         return page
 
     async def open_tab(self, url: str | None = None) -> TabInfo:
-        if self._context is None:
+        if not self.is_running():
             raise BrowserNotRunningError("Browser is not running.")
         if url is not None:
             _validate_url(url)
@@ -428,10 +509,9 @@ class BrowserSessionManager:
         # context event fired first; ``_register_page`` is idempotent and
         # returns the existing tab_id if the page is already tracked.
         if url is not None:
-            try:
-                await page.goto(url, timeout=_nav_timeout(self.settings), wait_until="domcontentloaded")
-            except Exception:
-                logger.exception("browser.open_tab_navigate_failed")
+            result = await self.navigate(tab_id, url)
+            if not result.ok:
+                raise BrowserUnavailableError(result.message)
         return self._tabs[tab_id]
 
     async def close_tab(self, tab_id: str) -> bool:
@@ -446,7 +526,8 @@ class BrowserSessionManager:
         return True
 
     def set_active_tab(self, tab_id: str) -> bool:
-        if tab_id not in self._tabs:
+        self.list_tabs()
+        if not self.is_running() or tab_id not in self._tabs:
             return False
         for tid, info in self._tabs.items():
             info.is_active = tid == tab_id
@@ -457,9 +538,13 @@ class BrowserSessionManager:
     # Observation
     # ------------------------------------------------------------------
 
-    async def observe(self, tab_id: str) -> PageObservation:
+    async def observe(self, tab_id: str, *, text_limit: int | None = None) -> PageObservation:
         page = self.get_page(tab_id)
-        observation = await observe_page(page, tab_id=tab_id, settings=self.settings)
+        try:
+            observation = await observe_page(page, tab_id=tab_id, settings=self.settings, text_limit=text_limit)
+        except Exception:
+            self.registry.invalidate_tab(tab_id)
+            raise
         self.registry.record(tab_id, observation.observation_id, observation.elements)
         info = self._tabs.get(tab_id)
         if info is not None:
@@ -483,6 +568,7 @@ class BrowserSessionManager:
     ) -> ActionResult:
         _validate_url(url)
         page = self.get_page(tab_id)
+        self.registry.invalidate_tab(tab_id)
         self._tabs[tab_id].state = TabState.NAVIGATING
         try:
             await ops.navigate(
@@ -492,11 +578,16 @@ class BrowserSessionManager:
                 wait_until=wait_until or "domcontentloaded",
             )
         except PlaywrightTimeoutError as exc:
-            self._tabs[tab_id].state = TabState.ERROR
-            return _fail("navigate", "timeout", str(exc), tab_id)
+            if tab_id in self._tabs:
+                self._tabs[tab_id].state = TabState.ERROR
+            return _fail("navigate", "timeout", "The page did not load in time. Check the address and connection.", tab_id)
         except PlaywrightError as exc:
-            self._tabs[tab_id].state = TabState.ERROR
-            return _fail("navigate", "navigation_error", str(exc), tab_id)
+            if tab_id in self._tabs:
+                self._tabs[tab_id].state = TabState.ERROR
+            if not self.is_running() or page.is_closed() or "has been closed" in str(exc).lower():
+                self._unregister_page(page)
+                return _fail("navigate", "browser_closed", "The browser or tab closed during navigation. Submit a new Open URL task to reconnect.", tab_id)
+            return _fail("navigate", "navigation_error", str(exc)[:500], tab_id)
 
         return await self._observe_after_action(
             tab_id, "navigate", f"Navigated to {url}"
@@ -773,6 +864,8 @@ class BrowserSessionManager:
         self._active_tab_id = tab_id
         try:
             page.on("dialog", self._on_dialog)
+            page.on("download", self._on_download)
+            page.on("close", lambda *_: self._unregister_page(page))
         except Exception:
             logger.exception("browser.attach_dialog_handler_failed")
         return tab_id
@@ -876,17 +969,6 @@ def _nav_timeout(settings: Settings) -> int:
 
 def _action_timeout(settings: Settings) -> int:
     return int(settings.browser_action_timeout_seconds * 1000)
-
-
-def _validate_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in _HTTP_SCHEMES:
-        raise ValueError(
-            f"Unsupported URL scheme '{parsed.scheme or '(none)'}'. "
-            "Only http and https are permitted."
-        )
-    if not parsed.hostname:
-        raise ValueError("URL is missing a hostname.")
 
 
 def _safe_url(page: Page) -> str:

@@ -72,16 +72,23 @@ class OllamaProvider:
         self.base_url = base_url.rstrip("/")
         self._client = client
         self._timeout = float(timeout_seconds)
+        self.cpu_only = False
+        self.agent_context = 2048
+        self.agent_keep_alive = "30m"
 
     @classmethod
     def from_settings(
         cls, settings: Settings, *, client: httpx.AsyncClient
     ) -> "OllamaProvider":
-        return cls(
+        provider = cls(
             base_url=settings.ollama_base_url,
             client=client,
             timeout_seconds=settings.ollama_request_timeout_seconds,
         )
+        provider.cpu_only = settings.ollama_cpu_only
+        provider.agent_context = settings.ollama_agent_context
+        provider.agent_keep_alive = settings.ollama_agent_keep_alive
+        return provider
 
     # ------------------------------------------------------------------
     # Availability
@@ -601,6 +608,8 @@ class OllamaProvider:
             "temperature": request.temperature,
             "num_ctx": request.context_length,
         }
+        if self.cpu_only:
+            options["num_gpu"] = 0
         if request.output_limit is not None:
             options["num_predict"] = request.output_limit
         if request.stop:

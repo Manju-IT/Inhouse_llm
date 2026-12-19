@@ -165,6 +165,7 @@ Discovery and launch:
 - ``desktop.list_windows`` lists visible top-level windows. Each window
   has a ``handle`` used by every other desktop tool.
 - ``desktop.get_active_window`` returns the currently focused window.
+- ``desktop.read_window_text(mode="ocr")`` reads locally recognized visible text; OCR regions are image-relative observations, not clickable controls. Use UI Automation for interactions.
 
 Observe-act pattern (mandatory):
 1. ``desktop.observe_window(window_handle=...)`` returns an

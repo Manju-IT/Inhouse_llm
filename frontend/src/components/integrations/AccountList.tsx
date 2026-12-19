@@ -81,7 +81,7 @@ export function AccountList({ accounts }: Props) {
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-sm font-medium truncate">
-                {account.display_name || account.email || account.account_key}
+                {account.display_name || account.email || account.account_key} <span className="text-xs text-fg-muted">· Account {account.id}</span>
               </span>
               <Badge tone={statusTone(account.status)}>
                 {statusLabel(account.status)}

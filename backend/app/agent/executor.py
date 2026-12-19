@@ -198,6 +198,14 @@ class AgentExecutor:
                     if adaptive:
                         return await self._finish_adaptive(next_step.description, accumulated_evidence, iteration_count, tool_call_count)
                     return await self._finish_completed(accumulated_evidence, iteration_count, tool_call_count)
+                # Only trusted direct plans may bind real IDs from persisted predecessor output.
+                from .composed_route import RATIONALE as MAIL_COMPOSED
+                if not self.model_name and self.plan.rationale == MAIL_COMPOSED and next_step.step_id != "mail_search":
+                    actual, reason = await self._bind_mail_step(next_step)
+                    if actual is None:
+                        return await self._finish_completed(accumulated_evidence, iteration_count, tool_call_count,
+                                                            incomplete_reason=reason)
+                    next_step = actual
                 if (not self.model_name and next_step.step_id == "local_reveal"
                         and next_step.tool_input == {"path": "$unique_search_result"}):
                     search_rows = (await self.session.execute(select(ExecutionStep).where(
@@ -215,7 +223,7 @@ class AgentExecutor:
                 # Direct composed reads are bound to a specific, persisted
                 # verified window, not a potentially ambiguous app name. Never
                 # allow a model-generated plan to inject a binding directive.
-                if (not self.model_name and next_step.tool_id == "desktop.read_window_text"
+                if (not self.model_name and next_step.tool_id in ("desktop.read_window_text", "desktop.prepare_action", "desktop.inspect_controls")
                         and (next_step.rationale or "").startswith("bind_verified_window:")):
                     target_id = next_step.rationale.split(":", 1)[1]
                     target_row = await self.plan_repo.get_plan_step(self.plan.id, target_id)
@@ -230,10 +238,39 @@ class AgentExecutor:
                     if (not output.get("verified") or not output.get("activated") or window.get("is_protected")
                             or not isinstance(window.get("handle"), int) or window["handle"] <= 0
                             or not isinstance(window.get("process_id"), int) or window["process_id"] <= 0):
-                        return await self._finish_failed(summary="No verified predecessor window identity. No text was read.")
+                        return await self._finish_failed(summary="No verified predecessor window identity. No operation performed.")
                     next_step = next_step.model_copy(update={"tool_input": {
                         **(next_step.tool_input or {}), "expected_handle": window["handle"],
                         "expected_process_id": window["process_id"]}})
+                if next_step.tool_id == "desktop.execute_prepared_action":
+                    # Bind only to the current task's persisted preview. Never
+                    # trust a caller/model-supplied action body.
+                    requested = (next_step.tool_input or {}).get("proposal_id")
+                    previews = (await self.session.execute(select(ExecutionStep).where(
+                        ExecutionStep.task_id == self.task.id,
+                        ExecutionStep.tool_name == "desktop.prepare_action",
+                        ExecutionStep.status == StepStatus.SUCCEEDED.value,
+                    ).order_by(ExecutionStep.step_index.desc()))).scalars().all()
+                    preview = previews[0] if previews else None
+                    data = (preview.output_json or {}) if preview else {}
+                    proposal = data.get("proposal") or {}
+                    if not self.model_name and requested == "$prepared_action":
+                        target_id = (next_step.rationale or "").removeprefix("bind_prepared_action:")
+                        target = await self.plan_repo.get_plan_step(self.plan.id, target_id)
+                        if not target or not preview or preview.plan_id != self.plan.id or preview.plan_step_id != target.id:
+                            return await self._finish_failed(summary="No verified action preview in this plan. No input sent.")
+                        requested = data.get("proposal_id")
+                    if (not requested or requested != data.get("proposal_id")
+                            or requested != proposal.get("proposal_id")):
+                        return await self._finish_failed(summary="Action preview missing or outdated. No input sent.")
+                    attempts = (await self.session.execute(select(ExecutionStep).where(
+                        ExecutionStep.task_id == self.task.id,
+                        ExecutionStep.tool_name == "desktop.execute_prepared_action",
+                        ExecutionStep.status != StepStatus.PENDING.value,
+                    ))).scalars().all()
+                    if any((r.input_json or {}).get("proposal_id") == requested for r in attempts):
+                        return await self._finish_failed(summary="Action already attempted. Inspect its result; no replay.")
+                    next_step = next_step.model_copy(update={"tool_input": {"proposal_id": requested, "proposal": proposal}})
                 iteration_count += 1
                 await self.events.emit(
                     task_id=self.task.id,
@@ -307,6 +344,61 @@ class AgentExecutor:
     # Step execution
     # ------------------------------------------------------------------
 
+    async def _bind_mail_step(self, step: PlanStep) -> tuple[PlanStep | None, str]:
+        async def predecessor(sid: str, expected: str) -> dict:
+            target = await self.plan_repo.get_plan_step(self.plan.id, sid)
+            if target is None or target.tool_id != expected:
+                return {}
+            rows = (await self.session.execute(select(ExecutionStep).where(
+                ExecutionStep.plan_id == self.plan.id,
+                ExecutionStep.task_id == self.task.id,
+                ExecutionStep.plan_step_id == target.id,
+                ExecutionStep.tool_name == expected,
+                ExecutionStep.status == StepStatus.SUCCEEDED.value,
+            ))).scalars().all()
+            return rows[0].output_json or {} if len(rows) == 1 else {}
+
+        search = await self.plan_repo.get_plan_step(self.plan.id, "mail_search")
+        if search is None or search.tool_id not in ("integrations.gmail_search","integrations.outlook_search"):
+            return None, "No trusted mailbox search predecessor."
+        provider = search.tool_id.split(".")[1].split("_")[0]
+        data = await predecessor("mail_search", search.tool_id)
+        account = data.get("account_id")
+        hits = data.get("hits")
+        if (type(account) is not int or account <= 0 or not isinstance(hits,list)
+            or data.get("total") != len(hits)
+            or ((search.tool_input or {}).get("account_id") is not None and (search.tool_input or {})["account_id"] != account)):
+            return None, "Search result identity or account could not be verified."
+        if not hits:
+            return None, "No matching email returned. Nothing was downloaded or read."
+        if any(not isinstance(h,dict) or not isinstance(h.get("item_id"),str) or not 0<len(h["item_id"])<=200
+               or h.get("retrieval_status") != "api" for h in hits):
+            return None, "Candidate email identity/coverage is unverified. Select an authorized result manually."
+        ids={h["item_id"] for h in hits}
+        bounded=data.get("more_results_possible") is not False
+        if step.step_id == "mail_unique" and step.tool_id in (f"integrations.{provider}_read_message",f"integrations.{provider}_list_attachments"):
+            if bounded or len(ids)!=1:
+                return None, "Mailbox search was ambiguous or bounded. Select Read message or List attachments on the intended result."
+            return step.model_copy(update={"tool_input":{"account_id":account,"item_id":next(iter(ids))}}), ""
+        if step.step_id == "mail_discover" and step.tool_id == "integrations.discover_attachments":
+            if len(hits)>8:
+                return None,"Too many candidate emails; refine the query."
+            return step.model_copy(update={"tool_input":{"provider":provider,"account_id":account,
+                "messages":[{"item_id":h["item_id"],"title":str(h.get("title") or "")[:500]} for h in hits],
+                "filename":step.tool_input.get("filename"),"search_bounded":bounded}}), ""
+        if step.step_id == "mail_download" and step.tool_id == f"integrations.{provider}_retrieve_attachment":
+            discovered=await predecessor("mail_discover","integrations.discover_attachments")
+            matches=discovered.get("candidates")
+            if (bounded or discovered.get("complete") is not True or discovered.get("account_id")!=account
+                or discovered.get("provider")!=provider or not isinstance(matches,list) or len(matches)!=1):
+                return None,"Attachment selection is ambiguous, empty or incomplete. Review candidate results; no download was attempted."
+            match=matches[0]
+            if not isinstance(match,dict) or match.get("item_id") not in ids or not isinstance(match.get("attachment_id"),str):
+                return None,"Attachment identity could not be verified."
+            return step.model_copy(update={"tool_input":{"account_id":account,"item_id":match["item_id"],
+                                                        "attachment_id":match["attachment_id"]}}), ""
+        return None,"Unrecognized composed binding; no action executed."
+
     async def _execute_step(
         self,
         plan_step: PlanStep,
@@ -357,8 +449,10 @@ class AgentExecutor:
         adaptive_ui_write = self.plan.rationale == ADAPTIVE_RATIONALE and tool_cls.id in {
             "desktop.invoke_control", "desktop.click_control", "desktop.set_text",
             "desktop.send_keys", "desktop.type_text", "desktop.select_item",
+            "desktop.expand_control", "desktop.collapse_control", "desktop.scroll_control",
+            "browser.click", "browser.fill", "browser.type_text", "browser.select_option", "browser.press_key", "browser.scroll",
         }
-        if decision.decision == PermissionDecision.REQUIRE_APPROVAL or adaptive_ui_write:
+        if decision.decision == PermissionDecision.REQUIRE_APPROVAL or adaptive_ui_write or tool_cls.id == "desktop.execute_prepared_action":
             grant = await permission.find_grant(
                 fingerprint=invocation.fingerprint, task_id=self.task.id
             )
@@ -626,6 +720,7 @@ class AgentExecutor:
             tool_cls=tool_cls,
             arguments=arguments,
             fingerprint=fingerprint,
+            ttl_seconds=300 if tool_cls.id == "desktop.execute_prepared_action" else 900,
             extra_payload={
                 "step_id": plan_step.step_id,
                 "step_index": plan_step.step_index,
@@ -759,6 +854,7 @@ class AgentExecutor:
         accumulated_evidence: list[Evidence],
         iteration_count: int,
         tool_call_count: int,
+        incomplete_reason: str | None = None,
     ) -> ExecutorOutcome:
         rows = (await self.session.execute(select(ExecutionStep).where(ExecutionStep.plan_id == self.plan.id, ExecutionStep.status == StepStatus.SUCCEEDED.value).order_by(ExecutionStep.step_index))).scalars().all()
         searches = [row for row in rows if row.tool_name == "filesystem.search_files"]
@@ -767,7 +863,7 @@ class AgentExecutor:
             summary = f"Found {count} matching file result(s)." if count else "No matching files returned from the searched scope. Search coverage may be incomplete."
         else:
             summary = f"Executed {len(rows)} step(s); collected {len(accumulated_evidence)} evidence item(s)."
-        desktop_rows = [row for row in rows if row.tool_name in ("desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text")]
+        desktop_rows = [row for row in rows if row.tool_name in ("desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text", "desktop.execute_prepared_action", "desktop.inspect_controls")]
         if desktop_rows and not searches:
             row = desktop_rows[-1]
             data = row.output_json or {}
@@ -775,7 +871,7 @@ class AgentExecutor:
                 summary = str(data.get("message", "Desktop operation finished."))
                 if data.get("expected") is not None:
                     summary += f" Expected arithmetic result: {data['expected']}."
-            elif row.tool_name in ("desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text"):
+            elif row.tool_name in ("desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text", "desktop.execute_prepared_action", "desktop.inspect_controls"):
                 summary = str(data.get("message", "Desktop operation finished."))
             elif row.tool_name == "desktop.launch_named_app":
                 summary = f"Launch requested: {data.get('target', 'application')}. Foreground window not verified."
@@ -793,7 +889,56 @@ class AgentExecutor:
             summary += " Explorer launch requested." if launch.tool_name == "filesystem.open_containing_folder" else " Default application launch requested."
         elif searches and count > 0:
             summary += " Select a result to reveal or open it."
-        unverified = any((row.tool_name in ("desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text") and not (row.output_json or {}).get("verified")) or (row.tool_name == "desktop.read_window_text" and (row.output_json or {}).get("truncated")) for row in desktop_rows)
+        unverified = any((row.tool_name in ("desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text", "desktop.execute_prepared_action", "desktop.inspect_controls") and not (row.output_json or {}).get("verified")) or (row.tool_name in ("desktop.read_window_text", "desktop.inspect_controls") and (row.output_json or {}).get("truncated")) for row in desktop_rows)
+        grounded = [row for row in rows if row.tool_name in (
+            "browser.visit_and_observe", "browser.observe", "browser.read_text", "browser.list_tabs",
+            "integrations.gmail_search", "integrations.outlook_search",
+            "integrations.gmail_read_message", "integrations.outlook_read_message",
+            "integrations.gmail_list_attachments", "integrations.outlook_list_attachments",
+            "integrations.gmail_retrieve_attachment", "integrations.outlook_retrieve_attachment",
+            "integrations.open_original", "search.federated", "integrations.discover_attachments",
+        )]
+        if grounded:
+            row = grounded[-1]
+            data = row.output_json or {}
+            tool = row.tool_name or ""
+            if tool == "search.federated":
+                summary = f"Returned {data.get('total_returned',0)} distinct file/email matches; {data.get('searched',0)} searches completed, {data.get('skipped',0)} skipped, {data.get('failed',0)} failed. Results are bounded and not exhaustive."
+            elif tool == "browser.list_tabs":
+                summary = f"Listed {data.get('total', 0)} open dedicated browser tab(s)."
+                if not data.get("session_id"):
+                    summary += " No dedicated browser session is currently running."
+            elif tool.startswith("browser."):
+                obs = data.get("observation") or data
+                summary = f"Observed {obs.get('title') or obs.get('url') or 'page'}; {len(obs.get('visible_text') or '')} visible text characters."
+                if data.get("search_field_found") is not None:
+                    summary += f" Identified {len(data.get('search_fields') or [])} visible search field(s)."
+                if obs.get("truncated_text") or obs.get("truncated"):
+                    summary += " Text is truncated."
+            elif tool == "integrations.discover_attachments":
+                summary = f"Identified {len(data.get('candidates', []))} attachment candidate(s). {data.get('reason','')}"
+            elif tool.endswith("_search"):
+                summary = f"Returned {data.get('total', 0)} matching email(s) from the selected account."
+                summary += " Results are bounded; more matches may exist."
+            elif tool.endswith("_read_message"):
+                summary = f"Retrieved message: {data.get('title') or '(no subject)'}."
+            elif tool.endswith("_list_attachments"):
+                summary = f"Listed {data.get('total', 0)} attachment(s)."
+            elif tool.endswith("_retrieve_attachment"):
+                summary = f"Saved {data.get('filename')} locally. Extraction: {data.get('extraction_status')}."
+            else:
+                summary = "Original source link retrieved."
+            unverified = unverified or any(r.verification_status == "unverified" for r in grounded)
+        from .composed_route import RATIONALE as MAIL_COMPOSED
+        if self.plan.rationale == MAIL_COMPOSED:
+            download_step = await self.plan_repo.get_plan_step(self.plan.id, "mail_download")
+            if download_step and (download_step.tool_input or {}).get("require_text"):
+                retrieved = [r.output_json or {} for r in rows if r.tool_name and r.tool_name.endswith("_retrieve_attachment")]
+                if retrieved and (retrieved[-1].get("extraction_status") != "success" or not retrieved[-1].get("extracted_text") or retrieved[-1].get("truncated")):
+                    incomplete_reason = incomplete_reason or "Attachment was saved, but complete text extraction was not verified."
+        if incomplete_reason:
+            summary = summary + " " + incomplete_reason
+            unverified = True
         final_status = FinalStatus.PARTIALLY_COMPLETED if unverified else FinalStatus.COMPLETED
         await self.persistence.finalize_task(
             self.task,

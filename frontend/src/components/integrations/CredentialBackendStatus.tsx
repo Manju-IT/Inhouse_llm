@@ -2,10 +2,11 @@ import { AlertTriangle, CheckCircle2, KeyRound } from "lucide-react";
 import { useCredentialsBackend } from "../../api/queries";
 import { Badge } from "../primitives/Badge";
 import { Card } from "../primitives/Card";
+import { Button } from "../primitives/Button";
 import { Spinner } from "../primitives/Spinner";
 
 export function CredentialBackendStatus() {
-  const { data, isLoading, isError, error } = useCredentialsBackend();
+  const { data, isLoading, isError, error, refetch, isFetching } = useCredentialsBackend();
 
   return (
     <Card className="space-y-2">
@@ -17,6 +18,7 @@ export function CredentialBackendStatus() {
             {data.available ? "ready" : "unavailable"}
           </Badge>
         ) : null}
+        <Button size="sm" variant="secondary" disabled={isFetching} onClick={() => void refetch()}>Retest</Button>
       </div>
 
       {isLoading ? <Spinner label="Checking credential backend…" /> : null}
@@ -43,15 +45,13 @@ export function CredentialBackendStatus() {
             <div className="flex items-center gap-1 text-success">
               <CheckCircle2 size={12} />
               <span>
-                OAuth tokens are stored in the OS credential store, not in
-                the database.
+                Large credential write/read/delete check passed. OAuth tokens stay in the OS credential store.
               </span>
             </div>
           ) : (
             <p className="text-warning">
               Integration accounts cannot be connected until credential
-              storage is available. Install the{" "}
-              <code className="font-mono">keyring</code> package.
+              storage is available. Check the reason above, then retest.
             </p>
           )}
         </div>

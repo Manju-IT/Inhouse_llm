@@ -30,7 +30,7 @@ class CompoundDesktopTool(Tool):
     risk = RiskLevel.LOCAL_REVERSIBLE
     side_effects = SideEffectKind.LOCAL_WRITE
     retry_safe = False
-    timeout_seconds = 75.0
+    timeout_seconds = 140.0
     input_schema = Input
     output_schema = Output
 
@@ -83,7 +83,7 @@ class CompoundDesktopTool(Tool):
                 raise ToolPermanentError(f"No unique new {app} window appeared. Close any existing {app} windows manually if safe and retry; no input sent.")
             hwnd = target.handle
             async def foreground():
-                await bounded("desktop_activate", f"Activating {app}.", lambda: mgr.activate_window(hwnd), 4, writing=True)
+                await bounded("desktop_activate", f"Activating {app}.", lambda: mgr.activate_window(hwnd), 8 + context.settings.desktop_focus_wait_seconds, writing=True)
                 active = await bounded("desktop_foreground", "Verifying the foreground window.", mgr.get_active_window, 3)
                 if not active or active.handle != hwnd or (active.process_name or "").casefold() not in processes:
                     raise ToolPermanentError("Target is not foreground or its process changed; no input sent.")

@@ -14,6 +14,9 @@ OAuth tokens are never logged or stored in the database.
 from __future__ import annotations
 
 import json
+import hashlib
+import re
+import threading
 import logging
 import uuid
 from datetime import datetime
@@ -25,6 +28,14 @@ from .errors import IntegrationConfigurationError, IntegrationError
 
 logger = logging.getLogger(__name__)
 
+# Windows generic credential blobs are limited to 2560 bytes. JSON is ASCII
+# (ensure_ascii=True), and Windows keyring may encode it as UTF-16LE.
+_CHUNK_CHARS = 900
+_MAX_CHUNKS = 128
+_MANIFEST_KEY = "personalos_chunked_v1"
+_LOCK = threading.RLock()  # One backend worker, as required by PersonalOS.
+
+
 
 # ------------------------------------------------------------------
 # Keyring import
@@ -33,13 +44,11 @@ logger = logging.getLogger(__name__)
 try:
     import keyring
 
-    from keyring.errors import KeyringError
 
     _KEYRING_AVAILABLE = True
 
 except ImportError:
     keyring = None
-    KeyringError = Exception
     _KEYRING_AVAILABLE = False
 
 
@@ -68,63 +77,24 @@ class CredentialStore:
                 "Install it using: pip install keyring",
             )
 
-        service = f"{self.service_prefix}.availability-check"
+        provider = "availability-check"
         username = f"probe-{uuid.uuid4().hex}"
-        test_value = uuid.uuid4().hex
-
+        token = TokenBundle(access_token="probe-" + "x" * 3000,
+                            refresh_token=None, token_type="Bearer",
+                            scopes=(), expires_at=None)
         try:
-            backend = keyring.get_keyring()
-
-            # A backend object existing does not guarantee that
-            # Windows Credential Manager is operational.
-            keyring.set_password(
-                service,
-                username,
-                test_value,
-            )
-
-            stored_value = keyring.get_password(
-                service,
-                username,
-            )
-
-            if stored_value != test_value:
-                return (
-                    False,
-                    "Credential storage verification failed: "
-                    "stored value could not be retrieved correctly.",
-                )
-
+            self.save_tokens(provider=provider, account_key=username, tokens=token)
+            stored = self.load_tokens(provider=provider, account_key=username)
+            if stored is None or stored.access_token != token.access_token:
+                return False, "Credential storage round-trip failed."
             return True, None
-
-        except Exception as exc:
-            logger.warning(
-                "integration.credential_backend_unavailable",
-                extra={
-                    "backend": (
-                        type(keyring.get_keyring()).__name__
-                        if _KEYRING_AVAILABLE
-                        else "unavailable"
-                    ),
-                    "error": type(exc).__name__,
-                },
-            )
-
-            return (
-                False,
-                f"Keyring backend unavailable: {type(exc).__name__}",
-            )
-
+        except IntegrationError as exc:
+            return False, str(exc)
         finally:
-            # Always attempt to remove the temporary test credential.
             try:
-                if _KEYRING_AVAILABLE:
-                    keyring.delete_password(service, username)
-            except Exception:
-                logger.warning(
-                    "integration.credential_probe_cleanup_failed",
-                    extra={"username": username},
-                )
+                self.delete_tokens(provider=provider, account_key=username)
+            except IntegrationError:
+                logger.warning("integration.credential_probe_cleanup_failed")
 
     def describe_backend(self) -> str:
         """Return the configured keyring backend name."""
@@ -182,33 +152,56 @@ class CredentialStore:
         username = self.username(account_key)
 
         try:
-            keyring.set_password(
-                service,
-                username,
-                payload,
-            )
-
+            with _LOCK:
+                previous = keyring.get_password(service, username)
+                previous_manifest = self._manifest(previous)
+                manifest = None
+                staged = []
+                pointer = None
+                try:
+                    if len(payload) <= _CHUNK_CHARS:
+                        pointer = payload
+                    else:
+                        chunks = [payload[i:i+_CHUNK_CHARS] for i in range(0, len(payload), _CHUNK_CHARS)]
+                        if len(chunks) > _MAX_CHUNKS:
+                            raise ValueError("credential bundle exceeds safe capacity")
+                        manifest = {"generation": uuid.uuid4().hex, "count": len(chunks),
+                                    "sha256": hashlib.sha256(payload.encode("ascii")).hexdigest()}
+                        for i, chunk in enumerate(chunks):
+                            part_service = self._part_service(service, username, manifest, i)
+                            staged.append(part_service)
+                            keyring.set_password(part_service, username, chunk)
+                            if keyring.get_password(part_service, username) != chunk:
+                                raise RuntimeError("credential part read-back mismatch")
+                        pointer = json.dumps({_MANIFEST_KEY: manifest}, separators=(",", ":"))
+                    # Publish only after all staged parts were successfully written.
+                    keyring.set_password(service, username, pointer)
+                    if keyring.get_password(service, username) != pointer:
+                        raise RuntimeError("credential pointer read-back mismatch")
+                except Exception:
+                    # If publishing failed, preserve the previous generation.
+                    # If the active pointer cannot be established, do not delete
+                    # possibly live parts: losing credentials would be worse.
+                    try:
+                        active = keyring.get_password(service, username)
+                        if active != previous and pointer is not None and active == pointer:
+                            if previous is None:
+                                keyring.delete_password(service, username)
+                            else:
+                                keyring.set_password(service, username, previous)
+                            active = keyring.get_password(service, username)
+                        if active == previous:
+                            for part_service in staged:
+                                self._cleanup_part(part_service, username)
+                    except Exception:
+                        logger.warning("integration.credential_rollback_unconfirmed")
+                    raise
+                if previous_manifest is not None:
+                    self._cleanup_generation(service, username, previous_manifest)
         except Exception as exc:
-            logger.error(
-                "integration.credentials_save_failed",
-                extra={
-                    "provider": provider,
-                    "error": type(exc).__name__,
-                },
-            )
+            raise self._store_error("save", provider, exc, len(payload)) from None
 
-            raise IntegrationError(
-                f"Failed to store credentials: {type(exc).__name__}",
-                code="credential_store_failed",
-            ) from exc
-
-        logger.info(
-            "integration.credentials_saved",
-            extra={
-                "provider": provider,
-                "account_key": account_key,
-            },
-        )
+        logger.info("integration.credentials_saved", extra={"provider": provider})
 
     # ------------------------------------------------------------------
     # Load
@@ -228,29 +221,27 @@ class CredentialStore:
         username = self.username(account_key)
 
         try:
-            payload = keyring.get_password(
-                service,
-                username,
-            )
-
+            with _LOCK:
+                payload = keyring.get_password(service, username)
+                if not payload:
+                    return None
+                manifest = self._manifest(payload)
+                if manifest is not None:
+                    parts = []
+                    for i in range(manifest["count"]):
+                        part = keyring.get_password(self._part_service(service, username, manifest, i), username)
+                        if not part or len(part) > _CHUNK_CHARS:
+                            raise ValueError("missing or invalid credential part")
+                        parts.append(part)
+                    payload = "".join(parts)
+                    if hashlib.sha256(payload.encode("ascii")).hexdigest() != manifest["sha256"]:
+                        raise ValueError("credential checksum mismatch")
+                result = self._deserialize(payload)
+                if result is None:
+                    raise ValueError("invalid stored credential")
+                return result
         except Exception as exc:
-            logger.warning(
-                "integration.credential_load_failed",
-                extra={
-                    "provider": provider,
-                    "error": type(exc).__name__,
-                },
-            )
-
-            raise IntegrationError(
-                f"Failed to retrieve credentials: {type(exc).__name__}",
-                code="credential_load_failed",
-            ) from exc
-
-        if not payload:
-            return None
-
-        return self._deserialize(payload)
+            raise self._store_error("load", provider, exc) from None
 
     # ------------------------------------------------------------------
     # Delete
@@ -264,30 +255,23 @@ class CredentialStore:
     ) -> None:
         """Delete OAuth tokens from the OS credential store."""
 
-        if not _KEYRING_AVAILABLE:
-            return
-
+        self._require_keyring()
         service = self.service_name(provider)
         username = self.username(account_key)
-
         try:
-            keyring.delete_password(
-                service,
-                username,
-            )
-
-        except KeyringError:
-            # Missing credentials are normal during repeated deletion.
-            pass
-
+            with _LOCK:
+                previous = keyring.get_password(service, username)
+                if previous is None:
+                    return
+                manifest = self._manifest(previous)
+                # Delete the pointer only after all parts are removed. If cleanup
+                # fails, keep the pointer so a repeated disconnect can retry.
+                if manifest is not None:
+                    for i in range(manifest["count"]):
+                        self._delete_if_present(self._part_service(service, username, manifest, i), username)
+                self._delete_if_present(service, username)
         except Exception as exc:
-            logger.warning(
-                "integration.credential_delete_failed",
-                extra={
-                    "provider": provider,
-                    "error": type(exc).__name__,
-                },
-            )
+            raise self._store_error("delete", provider, exc) from None
 
     # ------------------------------------------------------------------
     # Existence
@@ -314,6 +298,62 @@ class CredentialStore:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _manifest(payload: str | None) -> dict | None:
+        if not payload:
+            return None
+        data = json.loads(payload)
+        if not isinstance(data, dict) or _MANIFEST_KEY not in data:
+            return None
+        value = data[_MANIFEST_KEY]
+        if (not isinstance(value, dict)
+                or not isinstance(value.get("generation"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", value["generation"])
+                or type(value.get("count")) is not int
+                or not 1 <= value["count"] <= _MAX_CHUNKS
+                or not isinstance(value.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
+            raise ValueError("invalid credential manifest")
+        return value
+
+    @staticmethod
+    def _part_service(service: str, username: str, manifest: dict, index: int) -> str:
+        account_hash = hashlib.sha256(username.encode("utf-8")).hexdigest()
+        return f"{service}.bundle.{account_hash}.{manifest['generation']}.{index}"
+
+    @staticmethod
+    def _delete_if_present(service: str, username: str) -> None:
+        if keyring.get_password(service, username) is not None:
+            keyring.delete_password(service, username)
+            if keyring.get_password(service, username) is not None:
+                raise RuntimeError("credential deletion not confirmed")
+
+    def _cleanup_part(self, service: str, username: str) -> None:
+        try:
+            self._delete_if_present(service, username)
+        except Exception:
+            logger.warning("integration.credential_part_cleanup_failed")
+
+    def _cleanup_generation(self, service: str, username: str, manifest: dict) -> None:
+        for i in range(manifest["count"]):
+            self._cleanup_part(self._part_service(service, username, manifest, i), username)
+
+    @staticmethod
+    def _store_error(operation: str, provider: str, exc: Exception, chars: int | None = None) -> IntegrationError:
+        # Avoid exception text: backend errors might include secret values.
+        code = getattr(exc, "winerror", None)
+        if not isinstance(code, int) and exc.args and type(exc.args[0]) is int:
+            code = exc.args[0]
+        code = code if isinstance(code, int) else None
+        logger.error("integration.credential_operation_failed", extra={
+            "operation": operation, "provider": provider, "error_type": type(exc).__name__,
+            "winerror": code, "payload_chars": chars})
+        hint = f" (Windows error {code})" if code is not None else f" ({type(exc).__name__})"
+        return IntegrationError(
+            f"Credential storage {operation} failed{hint}. Check the Integrations credential storage test "
+            "and Windows Credential Manager in your signed-in desktop session. Reconnect if necessary.",
+            code={"save":"credential_store_failed","load":"credential_load_failed","delete":"credential_delete_failed"}[operation])
+
+    @staticmethod
     def _require_keyring() -> None:
         """Ensure the keyring package is installed."""
 
@@ -337,7 +377,7 @@ class CredentialStore:
                 if tokens.expires_at
                 else None
             ),
-            "extra": tokens.extra,
+            "extra": {k: v for k, v in tokens.extra.items() if k != "id_token"},
         }
 
         return json.dumps(

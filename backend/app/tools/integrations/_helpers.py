@@ -35,7 +35,7 @@ async def resolve_account(
     """Return the target account or raise a ``ToolPermanentError``.
 
     If ``account_id`` is given, that exact account is used. Otherwise the
-    first connected account for the provider is used. If no account is
+    sole connected account for the provider is used. If no account is
     connected, the error message tells the user which page to visit.
     """
     repo = IntegrationAccountRepository(session)
@@ -64,6 +64,13 @@ async def resolve_account(
             f"No {provider} account is connected. Open the Integrations "
             f"page to connect one.",
             code="no_connected_account",
+        )
+    if len(accounts) != 1:
+        raise ToolPermanentError(
+            f"Multiple {provider} accounts are connected. Choose an account on Integrations "
+            f"and append 'using account ID' to the request. Available account IDs: "
+            + ", ".join(str(a.id) for a in accounts),
+            code="account_ambiguous",
         )
     return accounts[0]
 

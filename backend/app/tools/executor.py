@@ -101,11 +101,21 @@ async def invoke_tool(
     # 3. Execute with timeout.
     tool = tool_cls()
     timeout = min(timeout_override or tool_cls.timeout_seconds, tool_cls.timeout_seconds)
+    # A model-proposed short timeout must not truncate the human handoff.
+    # The overall task deadline still applies.
+    if tool_cls.id in {"desktop.activate_window", "desktop.switch_named_window",
+                       "desktop.open_named_window", "desktop.compound_action", "desktop.execute_prepared_action"}:
+        timeout = tool_cls.timeout_seconds
     try:
-        output = await asyncio.wait_for(
-            tool.execute(arguments, context),
-            timeout=timeout,
-        )
+        from ..desktop.focus import focus_progress
+        progress_token = focus_progress.set(context.progress)
+        try:
+            output = await asyncio.wait_for(
+                tool.execute(arguments, context),
+                timeout=timeout,
+            )
+        finally:
+            focus_progress.reset(progress_token)
     except asyncio.TimeoutError:
         return ToolExecutionResult(
             status=ObservationStatus.TIMEOUT,
@@ -128,7 +138,7 @@ async def invoke_tool(
             error_code=exc.code,
             error_message=exc.message,
             duration_ms=_ms_since(started),
-            retry_safe=True,
+            retry_safe=tool_cls.retry_safe,
         )
     except Exception as exc:
         logger.exception("tool.unexpected_error", extra={"tool": tool_cls.id})
@@ -137,7 +147,7 @@ async def invoke_tool(
             error_code="unexpected_error",
             error_message=f"{type(exc).__name__}: {exc}",
             duration_ms=_ms_since(started),
-            retry_safe=True,
+            retry_safe=tool_cls.retry_safe,
         )
 
     # 4. Validate output.

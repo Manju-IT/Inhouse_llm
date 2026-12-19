@@ -27,6 +27,7 @@ if (-not (Test-Path $venvPython)) {
     Push-Location (Join-Path $RepoRoot "backend")
     try {
         python -m venv .venv
+        if ($LASTEXITCODE -ne 0) { throw "Virtual environment creation failed." }
     } finally {
         Pop-Location
     }
@@ -61,15 +62,28 @@ if (-not (Test-Path $frontendEnv)) {
 }
 
 # --- 4. Install dependencies ---------------------------------------------
-& (Join-Path $PSScriptRoot "install-deps.ps1")
+Push-Location (Join-Path $RepoRoot "backend")
+try {
+    & $venvPython -m pip install -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { throw "Backend dependency installation failed." }
+} finally { Pop-Location }
+Push-Location (Join-Path $RepoRoot "frontend")
+try {
+    npm install
+    if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed." }
+} finally { Pop-Location }
 
 # --- 5. Apply database migrations ----------------------------------------
-& (Join-Path $PSScriptRoot "init-db.ps1")
+Push-Location (Join-Path $RepoRoot "backend")
+try {
+    & $venvPython -m alembic upgrade head
+    if ($LASTEXITCODE -ne 0) { throw "Database migration failed." }
+} finally { Pop-Location }
 
 Write-Host ""
 Write-Host "Setup complete."
 Write-Host ""
 Write-Host "Next steps:"
 Write-Host "  1. Review backend\.env (approved roots, model, ports)."
-Write-Host "  2. Start services with scripts\run-all.ps1."
+Write-Host "  2. Start the backend and frontend separately (README.md), or use the optional run-all.ps1."
 Write-Host "  3. Open http://127.0.0.1:5173 in your browser."

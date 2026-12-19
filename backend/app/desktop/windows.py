@@ -41,6 +41,7 @@ from ._win32 import (
     show_window,
 )
 from .contracts import WindowInfo
+from .safety import assert_action_live
 from .errors import (
     DesktopActionError,
     DesktopNotAvailableError,
@@ -121,15 +122,26 @@ class WindowService:
 
     # --- State manipulation ------------------------------------------
 
-    def activate(self, hwnd: int) -> None:
+    def activate(self, hwnd: int, *, expected_pid: int | None = None, expected_title: str | None = None) -> None:
         self._assert_exists(hwnd)
         self._assert_not_protected(hwnd)
+        assert_action_live()
+        pid = get_window_pid(hwnd)
+        title = get_window_title(hwnd)
+        if ((expected_pid is not None and pid != expected_pid) or
+                (expected_title is not None and title != expected_title)):
+            raise DesktopActionError("Window identity changed before activation.", code="focus_target_changed")
         if get_foreground_window() == hwnd:
             return
         if is_window_iconic(hwnd):
             show_window(hwnd, SW_RESTORE)
         import time
         for _ in range(3):
+            assert_action_live()
+            self._assert_exists(hwnd)
+            self._assert_not_protected(hwnd)
+            if get_window_pid(hwnd) != pid or get_window_title(hwnd) != title:
+                raise DesktopActionError("Window identity changed during activation.", code="focus_target_changed")
             if set_foreground_window(hwnd):
                 return
             time.sleep(.15)

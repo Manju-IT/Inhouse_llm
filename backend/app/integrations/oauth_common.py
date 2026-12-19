@@ -231,8 +231,7 @@ class OAuthHelper:
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=seconds)
 
         extra: dict[str, Any] = {}
-        if "id_token" in data and isinstance(data["id_token"], str):
-            extra["id_token"] = data["id_token"]
+        # Identity is retrieved via userinfo/Graph; do not retain unused ID tokens.
 
         return TokenBundle(
             access_token=access_token,

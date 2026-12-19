@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from .base import BaseRepository
 from ..enums import IntegrationStatus
@@ -150,22 +150,23 @@ class OAuthStateRepository(BaseRepository[IntegrationOAuthState]):
         self, *, provider: str, state: str
     ) -> IntegrationOAuthState | None:
         """Return the row and mark it consumed; reject expired or reused."""
-        stmt = select(IntegrationOAuthState).where(
-            IntegrationOAuthState.provider == provider,
-            IntegrationOAuthState.state == state,
+        # SQLite stores UTC timestamps without tzinfo on reload. Compare in
+        # the database, not Python, and claim the state in one atomic UPDATE
+        # so two callbacks cannot consume the same authorization.
+        now = datetime.now(timezone.utc)
+        stmt = (
+            update(IntegrationOAuthState)
+            .where(
+                IntegrationOAuthState.provider == provider,
+                IntegrationOAuthState.state == state,
+                IntegrationOAuthState.consumed_at.is_(None),
+                IntegrationOAuthState.expires_at > now,
+            )
+            .values(consumed_at=now)
+            .returning(IntegrationOAuthState)
         )
         result = await self.session.execute(stmt)
-        row = result.scalar_one_or_none()
-        if row is None:
-            return None
-        now = datetime.now(timezone.utc)
-        if row.consumed_at is not None:
-            return None
-        if row.expires_at < now:
-            return None
-        row.consumed_at = now
-        await self.session.flush()
-        return row
+        return result.scalar_one_or_none()
 
     async def purge_expired(self, older_than_seconds: int = 3600) -> int:
         cutoff = datetime.now(timezone.utc) - timedelta(

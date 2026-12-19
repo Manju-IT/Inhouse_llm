@@ -53,11 +53,14 @@ class _OutlookSearchInput(BaseModel):
 class _OutlookSearchOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: int
     account_key: str
     account_email: str | None
     query: str | None
     total: int
     hits: list[_EmailHit]
+    limit: int
+    more_results_possible: bool
 
 
 class OutlookSearchTool(Tool):
@@ -67,8 +70,8 @@ class OutlookSearchTool(Tool):
         "Search Outlook mail via Microsoft Graph. Accepts query text and "
         "structured filters (from, to, subject, has_attachments, after, "
         "before). Results include subject, sender, snippet, date, "
-        "attachment count, and a link. Falls back to Outlook Web when the "
-        "API is unavailable and a browser session exists."
+        "attachment count, and a link. Explicit browser accounts use Outlook Web when a "
+        "browser session exists."
     )
     category = "integrations"
     risk = RiskLevel.READ_ONLY
@@ -103,10 +106,13 @@ class OutlookSearchTool(Tool):
                 raise map_integration_error(exc) from exc
 
         return _OutlookSearchOutput(
+            account_id=account.id,
             account_key=account.account_key,
             account_email=account.email,
             query=arguments.query or arguments.raw_query,
             total=len(hits),
+            limit=arguments.limit,
+            more_results_possible=bool(getattr(hits, "next_page_token", None)) or len(hits) >= arguments.limit,
             hits=[
                 _EmailHit(
                     item_id=h.item_id,
@@ -136,6 +142,7 @@ class _OutlookReadInput(BaseModel):
 class _OutlookReadOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: int
     account_key: str
     item_id: str
     title: str
@@ -184,6 +191,7 @@ class OutlookReadMessageTool(Tool):
             body = body[: arguments.max_body_chars]
 
         return _OutlookReadOutput(
+            account_id=account.id,
             account_key=account.account_key,
             item_id=detail.hit.item_id,
             title=detail.hit.title,
@@ -217,6 +225,7 @@ class _OutlookAttListInput(BaseModel):
 class _OutlookAttListOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: int
     account_key: str
     item_id: str
     attachments: list[dict[str, Any]]
@@ -252,6 +261,7 @@ class OutlookListAttachmentsTool(Tool):
                 raise map_integration_error(exc) from exc
 
         return _OutlookAttListOutput(
+            account_id=account.id,
             account_key=account.account_key,
             item_id=arguments.item_id,
             attachments=[
@@ -279,6 +289,7 @@ class _OutlookRetrieveInput(BaseModel):
 class _OutlookRetrieveOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: int
     account_key: str
     item_id: str
     attachment_id: str
@@ -336,6 +347,7 @@ class OutlookRetrieveAttachmentTool(Tool):
             raise map_integration_error(exc) from exc
 
         return _OutlookRetrieveOutput(
+            account_id=account.id,
             account_key=enriched.account_key,
             item_id=enriched.item_id,
             attachment_id=enriched.attachment_id,

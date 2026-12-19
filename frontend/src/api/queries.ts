@@ -620,8 +620,8 @@ export function useCredentialsBackend() {
   return useQuery({
     queryKey: ["credentialsBackend"],
     queryFn: () => apiClient.credentialsBackend(),
-    refetchInterval: 60_000,
-    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
   });
 }
 

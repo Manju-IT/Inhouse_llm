@@ -46,7 +46,10 @@ from .tabs import (
 )
 
 
+from .workflow import BrowserVisitTool
+
 _BROWSER_TOOLS = (
+    BrowserVisitTool,
     BrowserLaunchTool,
     BrowserCloseTool,
     BrowserListSessionsTool,

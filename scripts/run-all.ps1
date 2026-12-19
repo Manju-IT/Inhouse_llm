@@ -1,13 +1,15 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Starts the backend and frontend in separate PowerShell windows.
+    Starts the backend and frontend; optionally starts the desktop companion.
 
 .DESCRIPTION
-    Opens two new PowerShell windows, each running one of the per-service
-    scripts. This window exits after both windows are launched; closing
-    it does not stop the services. Use scripts\stop-all.ps1 to stop both.
+    Use -WithCompanion to start the native desktop companion as well.
+    This window exits after launching the services. Use scripts\stop-all.ps1
+    to stop them.
 #>
+
+param([switch]$WithCompanion)
 
 $ErrorActionPreference = "Stop"
 
@@ -29,10 +31,19 @@ Start-Process powershell -ArgumentList @(
     "-File", ('"{0}"' -f (Join-Path $ScriptsDir "run-frontend.ps1"))
 )
 
+if ($WithCompanion) {
+    Write-Host "Starting the native desktop companion..."
+    Start-Process powershell -ArgumentList @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", ('"{0}"' -f (Join-Path $ScriptsDir "run-companion.ps1"))
+    )
+}
+
 Write-Host ""
 Write-Host "PersonalOS AI services are starting."
 Write-Host "  Frontend:  http://127.0.0.1:5173"
 Write-Host "  Backend:   http://127.0.0.1:8765"
 Write-Host "  API docs:  http://127.0.0.1:8765/docs"
 Write-Host ""
-Write-Host "To stop both, run: scripts\stop-all.ps1"
+Write-Host "To stop the services, run: scripts\stop-all.ps1"

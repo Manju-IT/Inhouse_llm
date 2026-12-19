@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import sys
 from typing import Any
 
@@ -49,11 +50,16 @@ class JsonFormatter(logging.Formatter):
     """Formats log records as single-line JSON objects."""
 
     def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        # OAuth redirect URLs may include one-time authorization codes/state.
+        # Never print the query string on callback access logs.
+        if record.name == "uvicorn.access":
+            message = re.sub(r"(/api/v1/integrations/oauth/callback/[^?\s\x22]+)\?[^\s\x22]*", r"\1?[redacted]", message)
         payload: dict[str, Any] = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": message,
             "request_id": request_id_var.get(),
         }
 

@@ -40,3 +40,5 @@ mss>=9.0.1,<11; sys_platform == "win32"
 psutil>=5.9.8,<7
 pywin32>=306; sys_platform == "win32"
 pyperclip>=1.8.2,<2
+# Phase 8D: in-memory pixel comparison (no screenshot persistence)
+Pillow>=10.4,<14

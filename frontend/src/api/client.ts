@@ -23,6 +23,8 @@ import type {
   DirectoryListing,
   DocumentRead,
   DownloadList,
+  DesktopHelperResult,
+  DesktopOcrDiagnostic,
   DownloadResult,
   DriveInfo,
   ExecutionStepDetailList,
@@ -211,6 +213,15 @@ export const apiClient = {
   info(): Promise<InfoResponse> { return fetchJson("/api/v1/info"); },
   capabilities(): Promise<CapabilitiesResponse> { return fetchJson("/api/v1/capabilities"); },
   session(): Promise<SessionResponse> { return fetchSessionToken(); },
+  openDesktopProbe(): Promise<DesktopHelperResult> {
+    return fetchJson("/api/v1/desktop/diagnostics/probe", { method: "POST" }, true);
+  },
+  openDesktopCompanion(): Promise<DesktopHelperResult> {
+    return fetchJson("/api/v1/desktop/diagnostics/companion", { method: "POST" }, true);
+  },
+  runDesktopOcrDiagnostic(): Promise<DesktopOcrDiagnostic> {
+    return fetchJson("/api/v1/desktop/diagnostics/ocr", { method: "POST" }, true);
+  },
 
   // --- settings --------------------------------------------------------
   getSettings(): Promise<UserSettings> { return fetchJson("/api/v1/settings"); },

@@ -12,6 +12,7 @@ from . import (
     capabilities,
     conversations,
     documents,
+    desktop,
     execution,
     filesystem,
     health,
@@ -42,6 +43,7 @@ api_router.include_router(audit.router, tags=["audit"])
 api_router.include_router(models.router, tags=["models"])
 api_router.include_router(inference.router, tags=["inference"])
 api_router.include_router(agent.router, tags=["agent"])
+api_router.include_router(desktop.router, tags=["desktop"])
 api_router.include_router(filesystem.router, tags=["filesystem"])
 api_router.include_router(search.router, tags=["search"])
 api_router.include_router(knowledge.router, tags=["knowledge"])

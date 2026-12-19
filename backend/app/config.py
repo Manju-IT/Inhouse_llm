@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     logging_level: str = "INFO"
 
     # --- Local AI ------------------------------------------------------
+    ollama_cpu_only: bool = True
+    ollama_agent_context: int = Field(default=2048, ge=1024, le=32768)
+    ollama_agent_keep_alive: str = "30m"
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_model: str | None = None
     ollama_request_timeout_seconds: float = Field(default=120.0, gt=0.0)
@@ -179,7 +182,18 @@ class Settings(BaseSettings):
     desktop_screenshot_max_bytes: int = Field(
         default=20 * 1024 * 1024, ge=1024
     )
+    # Phase 8B: local-only visible text recognition. The executable is
+    # chosen by local configuration, never by a model or a tool argument.
+    desktop_ocr_enabled: bool = True
+    desktop_ocr_auto_fallback: bool = True
+    # Phase 8D: explicit approval required for every visual pointer click.
+    desktop_visual_actions_enabled: bool = True
+    desktop_ocr_executable: Path | None = None
+    desktop_ocr_language: str = Field(default="eng", pattern=r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+){0,3}$", max_length=80)
+    desktop_ocr_timeout_seconds: float = Field(default=12.0, ge=2, le=30)
+    desktop_ocr_max_pixels: int = Field(default=8_500_000, ge=100_000, le=16_000_000)
     desktop_foreground_required: bool = True
+    desktop_focus_wait_seconds: float = Field(default=30.0, ge=0.0, le=60.0)
     desktop_emergency_stop_duration_seconds: float = Field(
         default=30.0, gt=0.0, le=3600.0
     )

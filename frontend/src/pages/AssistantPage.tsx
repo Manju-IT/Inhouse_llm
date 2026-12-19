@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Info, Square, X } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   useApproval, useDecideApproval, useCancelTask, useConversations, useCreateConversation,
   useCreateTask, useDeleteConversation, useMessages, useModelPreferences,
@@ -8,6 +8,8 @@ import {
 } from "../api/queries";
 import { apiClient } from "../api/client";
 import { AgentModeToggle, type AssistantMode } from "../components/agent/AgentModeToggle";
+import { VisualTargetPreview, getVisualProposal } from "../components/agent/VisualTargetPreview";
+import { GroundedResults } from "../components/agent/GroundedResults";
 import { ExecutionTimeline } from "../components/agent/ExecutionTimeline";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { ChatMessageList, type ChatItem } from "../components/chat/ChatMessageList";
@@ -61,6 +63,7 @@ function AgentTaskPanel({
     ? Number(approvalEvent.payload.approval_id) : null;
   const approvalQuery = useApproval(approvalId);
   const decideApproval = useDecideApproval();
+  const openCompanion = useMutation({mutationFn: apiClient.openDesktopCompanion, onSuccess: r => notify.success(r.message), onError: e => notify.error(e.message)});
   const approval = approvalQuery.data;
   const stepsQuery = useTaskSteps(task.public_id);
   const { refetch } = stepsQuery;
@@ -124,6 +127,14 @@ function AgentTaskPanel({
         <p className="text-sm font-medium">{String(lastPhase.payload.message ?? lastPhase.payload.stage ?? "")}</p>
         <div className="text-xs text-fg-muted font-mono">{String(lastPhase.payload.stage ?? "")}</div>
       </Card>}
+      {!isTerminalStatus && lastPhase?.payload.stage === "desktop_focus_required" && (
+        <Card className="border-warning/40 space-y-2">
+          <h3 className="text-sm font-semibold">Waiting for foreground access</h3>
+          <p className="text-sm">Select the requested window on the Windows taskbar. Keep that window active; the current task will continue automatically. If Windows refuses focus, the optional companion can assist.</p>
+          <Button size="sm" loading={openCompanion.isPending} onClick={() => openCompanion.mutate()}>Open optional companion</Button>
+          <p className="text-xs text-fg-muted">No terminal or script is required. You can also cancel this task; do not submit a duplicate task.</p>
+        </Card>
+      )}
       {currentTask.error && <Card className="border-danger/40"><p className="text-sm text-danger">{currentTask.error}</p></Card>}
       {error ? (
         <Card className="border-danger/40">
@@ -136,8 +147,10 @@ function AgentTaskPanel({
       {approval && approval.status === "pending" && <Card className="border-warning/40 space-y-2">
         <h3 className="text-sm font-semibold">Action requires your approval</h3>
         <p className="text-sm">{String(approval.payload.description ?? approval.payload.tool_name ?? approval.scope)}</p>
-        <pre className="text-xs whitespace-pre-wrap break-all">{JSON.stringify(approval.payload.arguments, null, 2)}</pre>
+        {getVisualProposal(approval.payload.arguments) && <VisualTargetPreview proposal={getVisualProposal(approval.payload.arguments)!}/>}
+        <details open={!getVisualProposal(approval.payload.arguments)}><summary className="text-xs cursor-pointer text-fg-muted">Exact approved arguments</summary><pre className="text-xs whitespace-pre-wrap break-all">{JSON.stringify(approval.payload.arguments, null, 2)}</pre></details>
         <p className="text-xs text-fg-muted">Check the target application and action before approving. Only these arguments will be authorized.</p>
+        {approval.expires_at && <p className="text-xs text-fg-muted">Approval expires at {new Date(approval.expires_at).toLocaleTimeString()}.</p>}
         <div className="flex gap-2">
           {(["granted", "denied"] as const).map(decision => <Button key={decision} size="sm" variant={decision === "granted" ? "primary" : "secondary"}
             loading={decideApproval.isPending} onClick={async () => {
@@ -157,8 +170,12 @@ function AgentTaskPanel({
           </div>
         </div>)}
       </Card>}
-      {(stepsQuery.data?.items ?? []).filter(step => step.status === "succeeded" && ["desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text"].includes(step.tool_name ?? "")).map((step, index) => {
+      {(stepsQuery.data?.items ?? []).filter(step => step.status === "succeeded" && (step.tool_name?.startsWith("browser.") || step.tool_name?.startsWith("integrations.") || step.tool_name === "search.federated")).map((step, index) =>
+        <GroundedResults key={`grounded-${index}`} tool={step.tool_name ?? ""} data={step.output_json ?? {}} disabled={!isTerminalStatus} onAction={onFileAction}/>
+      )}
+      {(stepsQuery.data?.items ?? []).filter(step => step.status === "succeeded" && ["desktop.list_running_apps", "desktop.list_installed_apps", "desktop.list_windows", "desktop.get_active_window", "desktop.launch_named_app", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text", "desktop.prepare_action", "desktop.execute_prepared_action", "desktop.inspect_controls"].includes(step.tool_name ?? "")).map((step, index) => {
         const data = step.output_json ?? {};
+        const proposal = data.proposal && typeof data.proposal === "object" ? data.proposal as Record<string, unknown> : null;
         const items = Array.isArray(data.items) ? data.items : data.window ? [data.window] : [];
         return <Card key={`desktop-${index}`} className="space-y-2">
           <h3 className="text-sm font-semibold">Desktop results</h3>
@@ -167,10 +184,49 @@ function AgentTaskPanel({
             {item.pid != null && <div className="text-xs text-fg-muted">PID: {String(item.pid)}</div>}
           </div>)}
           {typeof data.message === "string" && <p className="text-sm">{data.message}</p>}
+          {data.source === "ocr" && <div className="flex flex-wrap gap-2 items-center">
+            <Badge tone="info">Local OCR</Badge>
+            <Badge tone="neutral">{data.region_kind === "content" ? "Document / editor" : "Whole window"}</Badge>
+            {typeof data.occluded_fraction === "number" && data.occluded_fraction > 0 && <Badge tone="warning">{(data.occluded_fraction * 100).toFixed(1)}% masked</Badge>}
+            {data.low_confidence === true && <Badge tone="warning">Review recognition</Badge>}
+            {typeof data.average_confidence === "number" && <span className="text-xs text-fg-muted">Mean region confidence: {data.average_confidence}% (engine estimate)</span>}
+          </div>}
+          {data.source === "accessibility" && <Badge tone="neutral">UI Automation</Badge>}
           {typeof data.text === "string" && <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-sm select-text border border-border rounded p-2">{data.text}</pre>}
-          {data.truncated === true && <p className="text-xs text-fg-muted">Partial accessibility result. Some content may be missing.</p>}
-          {typeof data.target === "string" && <p className="text-sm">Launch requested: {data.target}</p>}
-          {!items.length && !data.target && <p className="text-sm">No entries returned.</p>}
+          {data.truncated === true && <p className="text-xs text-fg-muted">Partial result. Some content may be missing.</p>}
+          {data.source === "ocr" && Array.isArray(data.regions) && <details className="border border-border rounded p-2">
+            <summary className="cursor-pointer text-sm font-medium">Recognized text regions ({data.regions.length})</summary>
+            <p className="text-xs text-fg-muted mt-2">Snapshot: {String(data.image_width)} × {String(data.image_height)} px · {String(data.language ?? "")}. Boxes are image-relative, not actionable controls. OCR is approximate.</p>
+            <div className="space-y-1 mt-2 max-h-72 overflow-auto">
+              {data.regions.map((region, i) => <div key={i} className="border-b border-border py-1.5">
+                <div className="text-sm break-words">{String(region.text ?? "")}</div>
+                <div className="text-xs text-fg-muted font-mono">[{Array.isArray(region.bounds) ? region.bounds.join(", ") : "unknown"}] · confidence {String(region.confidence)}%</div>
+              </div>)}
+            </div>
+          </details>}
+          {proposal && proposal.method === "visual_click" && <VisualTargetPreview proposal={proposal}/>}
+          {proposal && proposal.method !== "visual_click" && <div className="border border-border rounded p-3 text-sm space-y-1">
+            <Badge tone="warning">Preview only · approval required</Badge>
+            <div>Window: {String(proposal.window_title)}</div>
+            <div>Control: {String(proposal.control_name)} · {String(proposal.control_role)}</div>
+            <div>Action: {String(proposal.method)}</div>
+          </div>}
+          {Array.isArray(data.controls) && <div className="max-h-80 overflow-auto space-y-1">
+            {data.controls.map((control, i) => <div key={i} className="border border-border rounded p-2 text-sm">
+              <div className="font-medium select-all">{String(control.label)}</div>
+              <div className="text-xs text-fg-muted">{String(control.role)} · {Array.isArray(control.actions) ? control.actions.join(", ") : ""}</div>
+              {control.automation_id && <div className="text-xs text-fg-muted font-mono select-all">{String(control.automation_id)}</div>}
+            </div>)}
+            {data.controls.length === 0 && <p className="text-sm">No accessible actionable controls found.</p>}
+          </div>}
+          {data.method === "visual_click" && data.issued === true && <div className="text-sm space-y-1">
+            <Badge tone={data.screen_change === "changed" ? "info" : "neutral"}>{data.screen_change === "changed" ? "Screen change observed" : data.screen_change === "unchanged" ? "No significant change" : "After-state unavailable"}</Badge>
+            {data.verification_method === "ocr_counter_increment" && <p className="text-sm">Observed counter: {String(data.before_value)} → {String(data.after_value)}</p>}
+            {typeof data.change_fraction === "number" && <p className="text-xs text-fg-muted">Changed pixels: {(data.change_fraction*100).toFixed(2)}% · does not establish objective completion.</p>}
+          </div>}
+          {step.tool_name === "desktop.execute_prepared_action" && <Badge tone={data.verified === true ? "success" : "warning"}>{data.verified === true ? "State verified" : "Outcome requires review"}</Badge>}
+          {typeof data.target === "string" && step.tool_name === "desktop.launch_named_app" && <p className="text-sm">Launch requested: {data.target}</p>}
+          {!items.length && !data.target && !data.message && <p className="text-sm">No entries returned.</p>}
         </Card>;
       })}
       <ExecutionTimeline

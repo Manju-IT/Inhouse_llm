@@ -176,7 +176,7 @@ class Planner:
             response_mode="json",
             tools=None,
             think=planner_think(self.model_name),
-            keep_alive="5m",
+            keep_alive="30m",
         )
 
         async def chat_call(req):

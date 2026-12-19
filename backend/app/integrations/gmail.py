@@ -59,6 +59,7 @@ from .contracts import (
     ConnectionInstructions,
     ItemDetail,
     SearchHit,
+    SearchHitList,
     SearchQuery,
     TokenBundle,
 )
@@ -481,6 +482,12 @@ class GmailProvider(IntegrationProvider):
         tokens = await oauth.exchange_code(
             code=code, code_verifier=verifier, redirect_uri=redirect_uri
         )
+        if not (set(tokens.scopes) & {"https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/"}):
+            raise IntegrationAuthError(
+                "Mail-reading permission was not granted. Reconnect and grant Gmail readonly access. "
+                "Check the registered application's allowed scopes."
+            )
+
         info = await self._fetch_userinfo(tokens.access_token)
         account_key = info.get("sub") or info.get("email")
         if not account_key:
@@ -605,12 +612,7 @@ class GmailProvider(IntegrationProvider):
         query: SearchQuery,
     ) -> list[SearchHit]:
         if account.auth_kind == IntegrationAuthKind.API.value:
-            try:
-                return await self._search_api(account, query)
-            except IntegrationAuthError:
-                if not self._browser_available():
-                    raise
-                return await self._search_browser(account, query)
+            return await self._search_api(account, query)
         if account.auth_kind == IntegrationAuthKind.BROWSER.value:
             return await self._search_browser(account, query)
         raise IntegrationError(
@@ -632,6 +634,8 @@ class GmailProvider(IntegrationProvider):
             parts.append(f"subject:{query.subject}")
         if query.has_attachments is True:
             parts.append("has:attachment")
+        elif query.has_attachments is False:
+            parts.append("-has:attachment")
         if query.after:
             parts.append(f"after:{query.after.strftime('%Y/%m/%d')}")
         if query.before:
@@ -664,8 +668,6 @@ class GmailProvider(IntegrationProvider):
                 params=params,
                 headers=headers,
             )
-            self._raise_for_gmail_error(response)
-
             if response.status_code == 401:
                 # One transparent refresh + retry.
                 await self.refresh(account)
@@ -676,7 +678,7 @@ class GmailProvider(IntegrationProvider):
                     params=params,
                     headers=headers,
                 )
-                self._raise_for_gmail_error(response)
+            self._raise_for_gmail_error(response)
 
             try:
                 data = response.json()
@@ -698,14 +700,15 @@ class GmailProvider(IntegrationProvider):
                         client, headers, mid
                     )
                 except IntegrationError:
-                    continue
-                if meta is not None:
-                    hits.append(
-                        _message_to_hit(
-                            meta, account_key=account.account_key, item_id=mid
-                        )
-                    )
-        return hits
+                    raise
+                if meta is None:
+                    raise IntegrationError("Gmail did not return message metadata. Retry the search.", code="gmail_metadata_missing")
+                hit = _message_to_hit(meta, account_key=account.account_key, item_id=mid)
+                if query.has_attachments is True:
+                    from dataclasses import replace
+                    hit = replace(hit, has_attachments=True)
+                hits.append(hit)
+        return SearchHitList(hits, next_page_token=data.get("nextPageToken"))
 
     async def _fetch_message_metadata(
         self,
@@ -722,8 +725,7 @@ class GmailProvider(IntegrationProvider):
             params=params,
             headers=headers,
         )
-        if not response.is_success:
-            return None
+        self._raise_for_gmail_error(response)
         try:
             return response.json()
         except ValueError:
@@ -807,12 +809,7 @@ class GmailProvider(IntegrationProvider):
     ) -> ItemDetail:
         if account.auth_kind == IntegrationAuthKind.BROWSER.value:
             return await self._fetch_browser(account, item_id)
-        try:
-            return await self._fetch_api(account, item_id)
-        except IntegrationAuthError:
-            if not self._browser_available():
-                raise
-            return await self._fetch_browser(account, item_id)
+        return await self._fetch_api(account, item_id)
 
     async def _fetch_api(
         self, account: IntegrationAccount, item_id: str

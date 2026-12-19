@@ -172,11 +172,11 @@ async def observe_page(
     *,
     tab_id: str,
     settings: Settings,
+    text_limit: int | None = None,
 ) -> PageObservation:
     """Run the fixed observation JS and parse the result.
 
-    Never raises on page errors; on failure returns a minimal observation
-    with whatever URL/title could be recovered.
+    Raise on failed capture: a fabricated empty observation is not evidence.
     """
     observation_id = uuid.uuid4().hex[:12]
     captured_at = datetime.now(timezone.utc)
@@ -186,19 +186,17 @@ async def observe_page(
             OBSERVE_JS,
             {
                 "max_elements": settings.browser_max_observation_elements,
-                "max_text": settings.browser_max_observation_text_chars,
+                "max_text": min(50_000, max(200, text_limit or settings.browser_max_observation_text_chars)),
             },
         )
     except Exception as exc:
         logger.warning("browser.observe_failed", extra={"error": type(exc).__name__})
-        return PageObservation(
-            observation_id=observation_id,
-            tab_id=tab_id,
-            captured_at=captured_at,
-        )
+        raise RuntimeError("Unable to observe the page. It may be closed or navigating; retry when ready.") from exc
 
-    url = str(raw.get("url") or "")
-    title = str(raw.get("title") or "")
+    if not isinstance(raw, dict) or not raw.get("url") or raw.get("errors"):
+        raise RuntimeError("Page observation incomplete; no fresh result is available.")
+    url = str(raw["url"])[:4000]
+    title = str(raw.get("title") or "")[:500]
     visible_text = str(raw.get("visible_text") or "")
     truncated_text = bool(raw.get("truncated_text"))
     truncated_elements = bool(raw.get("truncated_elements"))

@@ -5,6 +5,7 @@ param(
     [string]$TaskId,
     [switch]$RunNotepadProbe,
     [switch]$ProbeQwen,
+    [switch]$ProbePlanner,
     [string]$Model = "qwen:7b"
 )
 $ErrorActionPreference = "Stop"
@@ -14,21 +15,23 @@ function Heading($Name) { Write-Host "`n=== $Name ===" -ForegroundColor Cyan }
 Heading "Backend identity"
 try { $health = Get-Json "$Base/health" } catch { throw "Cannot reach backend at $Base. Start the backend first. $($_.Exception.Message)" }
 $health | ConvertTo-Json -Depth 5
-if ($health.agent_build -ne "phase7G-20261216") {
-    Write-Warning "The responding server is not the Phase 7G build. Stop the old backend and start the updated backend before testing."
+if ($health.agent_build -ne "phase11-federated-20261218") {
+    Write-Warning "The responding server is not the Phase 8D build. Stop the old backend and start the updated backend before testing."
 }
 if ($health.task_runner_active -eq $false) { Write-Warning "Backend is online but the task runner is not active. Check startup logs." }
 if (-not $health.desktop_enabled) {
     Write-Warning "Desktop automation is disabled. Check backend/.env and restart."
 }
 Heading "Desktop tool registration"
-try {
-    $tool = Get-Json "$Base/agent/tools/desktop.compound_action"
-    $tool | Select-Object id, available, unavailable_reason, timeout_seconds | ConvertTo-Json -Depth 8
-} catch { Write-Warning "Desktop tool absent or inaccessible: $($_.Exception.Message)" }
+foreach ($toolId in @("desktop.compound_action", "desktop.switch_named_window", "desktop.open_named_window", "desktop.read_window_text")) {
+    try {
+        $tool = Get-Json "$Base/agent/tools/$toolId"
+        $tool | Select-Object id, available, unavailable_reason, timeout_seconds | ConvertTo-Json -Depth 8
+    } catch { Write-Warning "$toolId absent or inaccessible: $($_.Exception.Message)" }
+}
 
 if ($RunNotepadProbe) {
-    if ($health.agent_build -ne "phase7G-20261216") { throw "Refusing to create a probe on an unverified backend." }
+    if ($health.agent_build -ne "phase11-federated-20261218") { throw "Refusing to create a probe on an unverified backend." }
     Heading "New Notepad probe (opens Notepad and enters Hello World)"
     $session = Get-Json "$Base/session"
     $body = @{ instruction = 'Open Notepad and type "Hello World".'; max_seconds=60 } | ConvertTo-Json
@@ -81,25 +84,53 @@ try {
     if (Get-Command ollama -ErrorAction SilentlyContinue) { & ollama ps }
 } catch { Write-Warning $_.Exception.Message }
 
-if ($ProbeQwen) {
-    Heading "Independent local LLM inference"
+function Invoke-LocalModelProbe($Label, $Messages, $TokenLimit) {
+    Heading $Label
     $body = @{
         model = $Model
-        messages = @(@{role="user";content='Return JSON only: {"ok":true}'})
+        messages = $Messages
         stream = $false
         format = "json"
         keep_alive = "5m"
-        options = @{temperature=0;num_ctx=4096;num_predict=32}
-    } | ConvertTo-Json -Depth 10
-    try {
-        $answer = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/chat" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 180
-        [pscustomobject]@{model=$answer.model;done=$answer.done;reply=$answer.message.content;
-            total_seconds=[math]::Round($answer.total_duration/1e9,2);
-            load_seconds=[math]::Round($answer.load_duration/1e9,2);
-            generated_tokens=$answer.eval_count} | ConvertTo-Json
-    } catch {
-        Write-Warning "Direct Ollama inference failed: $($_.Exception.Message)"
-        if ($_.ErrorDetails.Message) { Write-Host $_.ErrorDetails.Message }
-        Write-Host "Check the Ollama server log for runner, memory, and runtime errors. This result is independent of PersonalOS desktop routing."
+        options = @{temperature=0;num_ctx=2048;num_predict=$TokenLimit}
     }
+    if ($Model -match "^qwen3([.:_-]|$)") { $body.think = $false }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $answer = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/chat" -Method Post -ContentType "application/json" -Body ($body | ConvertTo-Json -Depth 10) -TimeoutSec 180
+        $rate = $null
+        if ($answer.eval_duration -gt 0) { $rate = [math]::Round($answer.eval_count/($answer.eval_duration/1e9),2) }
+        [pscustomobject]@{
+            model=$answer.model;done=$answer.done;done_reason=$answer.done_reason;reply=$answer.message.content
+            wall_seconds=[math]::Round($watch.Elapsed.TotalSeconds,2)
+            total_seconds=[math]::Round($answer.total_duration/1e9,2)
+            load_seconds=[math]::Round($answer.load_duration/1e9,2)
+            prompt_tokens=$answer.prompt_eval_count
+            prompt_seconds=[math]::Round($answer.prompt_eval_duration/1e9,2)
+            generated_tokens=$answer.eval_count
+            generation_seconds=[math]::Round($answer.eval_duration/1e9,2)
+            generation_tokens_per_second=$rate
+        } | ConvertTo-Json
+        if (Get-Command ollama -ErrorAction SilentlyContinue) { & ollama ps }
+    } catch {
+        Write-Warning "Independent Ollama inference failed after $([math]::Round($watch.Elapsed.TotalSeconds,2))s: $($_.Exception.Message)"
+        if ($_.ErrorDetails.Message) { Write-Host $_.ErrorDetails.Message }
+        Write-Host "This request bypasses PersonalOS. If it fails, inspect the Ollama model runner and server logs; direct desktop workflows can still work."
+        $logPath = Join-Path $env:LOCALAPPDATA "Ollama\server.log"
+        if (Test-Path $logPath) { Write-Host "Ollama server log: $logPath (review errors locally before sharing)." }
+    }
+}
+
+if ($ProbeQwen) {
+    Invoke-LocalModelProbe "Independent tiny JSON generation (2048 context)" @(@{role="user";content='Return JSON only: {"ok":true}'}) 32
+}
+
+if ($ProbePlanner) {
+    # Synthetic decision only: never call any PersonalOS tool or act on the
+    # model's output. This distinguishes simple generation from schema/selection.
+    $messages = @(
+        @{role="system";content='Return JSON only: {"action":"tool","tool":"tool.id","args":{},"message":"short action"}. Use a listed tool. Available: desktop.list_windows {}, desktop.get_active_window {}, desktop.read_window_text {}, desktop.open_named_window {name:string}. Never guess handles.'},
+        @{role="user";content='Objective: open an example application called Notepad and inspect its visible text. Choose the first tool only.'}
+    )
+    Invoke-LocalModelProbe "Independent synthetic planner decision (no execution)" $messages 128
 }

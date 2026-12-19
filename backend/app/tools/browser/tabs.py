@@ -47,19 +47,20 @@ class BrowserListTabsTool(Tool):
 
     @classmethod
     async def is_available(cls, context: ToolContext) -> tuple[bool, str | None]:
-        available, reason = await check_browser_available(context)
-        if not available:
-            return available, reason
-        mgr = context.services.browser_manager
-        if mgr is None:
-            return False, "browser manager not initialized"
-        return session_running_state(mgr)
+        from ._helpers import require_manager
+        try:
+            require_manager(context)
+        except ToolPermanentError as exc:
+            return False, exc.message
+        return True, None
 
     async def execute(  # type: ignore[override]
         self, arguments: _ListTabsInput, context: ToolContext
     ) -> _ListTabsOutput:
-        mgr = require_running(context)
-        tabs = mgr.list_tabs()
+        from ._helpers import require_manager
+        mgr = require_manager(context)
+        await mgr.sync_active_tab()
+        tabs = await mgr.refresh_tabs()
         return _ListTabsOutput(
             session_id=mgr.session_public_id(),
             items=tabs,

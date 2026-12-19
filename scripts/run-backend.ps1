@@ -22,7 +22,7 @@ if (-not (Test-Path $PidDir)) {
 
 $venvPython = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
 if (-not (Test-Path $venvPython)) {
-    throw "Python virtual environment not found. Run scripts\setup.ps1 first."
+    throw "Python virtual environment not found. Create backend\.venv and install the backend dependencies manually, or use optional setup.ps1."
 }
 
 # --- Read host and port from backend\.env if present ---------------------

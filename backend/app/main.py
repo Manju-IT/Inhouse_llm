@@ -225,6 +225,7 @@ def _register_lifespan(app: FastAPI) -> None:
             session_factory=session_factory,
             poll_interval_seconds=settings.task_queue_poll_seconds,
             batch_size=1,
+            event_bus=event_bus,
         )
         _app.state.task_runner = task_runner
         try:

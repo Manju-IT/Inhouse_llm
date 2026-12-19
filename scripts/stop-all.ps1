@@ -53,6 +53,7 @@ function Stop-ServicePid {
     Write-Host "$Name`: stopped."
 }
 
+Stop-ServicePid -Name "companion"
 Stop-ServicePid -Name "frontend"
 Stop-ServicePid -Name "backend"
 

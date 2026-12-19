@@ -43,8 +43,10 @@ from .contracts import (
     WindowObservation,
 )
 from .discovery import DiscoveryService
+from .focus import FocusCoordinator, check_identity
 from .errors import (
     DesktopActionError,
+    DesktopForegroundError,
     DesktopNotAvailableError,
     DesktopProtectedWindowError,
     DesktopStoppedError,
@@ -70,6 +72,11 @@ from .interaction import (
 from .launcher import Launcher
 from .safety import EmergencyStop, assert_not_protected
 from .screenshot import CapturedImage, ScreenshotService
+from .ocr import OCRService
+from .visual_action import VisualActionService
+from .local_helpers import LocalHelperRuntime
+from .safety import assert_action_live
+from .perception import PerceptionService, VisualObservation
 from .uia import (
     ObservationRegistry,
     find_controls_sync,
@@ -104,9 +111,13 @@ class DesktopManager:
             settings=settings, discovery=self.discovery
         )
         self.screenshot_service = screenshot or ScreenshotService(settings=settings)
+        self.perception = PerceptionService(self.screenshot_service, OCRService(settings))
+        self.visual_actions = VisualActionService(settings, self.screenshot_service, self.perception.ocr)
         self.clipboard = clipboard or ClipboardService()
         self.safety = safety or EmergencyStop()
         self.registry = registry or ObservationRegistry()
+        self.focus = FocusCoordinator(self.safety, settings.desktop_focus_wait_seconds)
+        self.local_helpers = LocalHelperRuntime()
         self._pending_action: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
@@ -132,6 +143,7 @@ class DesktopManager:
 
     async def stop(self) -> None:
         """Called once at application shutdown. No persistent state to release."""
+        await asyncio.to_thread(self.local_helpers.close)
         self.registry.clear()
         self.safety.clear()
         logger.info("desktop.manager.stopped")
@@ -150,6 +162,7 @@ class DesktopManager:
         fallback_ok, fallback_reason = is_fallback_available()
         shot_ok, shot_reason = self.screenshot_service.is_available()
         clip_ok, clip_reason = self.clipboard.is_available()
+        ocr_ok, ocr_reason = self.visual_availability()
 
         enabled = self.feature_enabled()
         available = enabled and win32_ok
@@ -180,6 +193,8 @@ class DesktopManager:
                 "fallback_reason": fallback_reason,
                 "screenshot_available": shot_ok,
                 "screenshot_reason": shot_reason,
+                "ocr_available": ocr_ok,
+                "ocr_reason": ocr_reason,
                 "clipboard_available": clip_ok,
                 "clipboard_reason": clip_reason,
                 "emergency_stop_remaining_seconds": remaining,
@@ -229,7 +244,8 @@ class DesktopManager:
         if not self.feature_enabled():
             raise DesktopNotAvailableError()
         self.safety.assert_not_stopped()
-        from .errors import DesktopActionError
+        if self.focus.pending is not None:
+            raise DesktopActionError("A foreground handoff is in progress; other desktop actions are blocked.", code="desktop_action_busy")
         if self._pending_action is not None and not self._pending_action.done():
             raise DesktopActionError("A previous desktop action is still running. Wait, inspect the target, and do not retry yet.", code="desktop_action_busy")
         # Keep the worker reference until it really finishes. Cancelling an
@@ -295,6 +311,23 @@ class DesktopManager:
     # Launcher
     # ------------------------------------------------------------------
 
+    async def ensure_visual_probe(self):
+        """Open the exact built-in diagnostic on request, never on startup."""
+        return await self._run_action(self.local_helpers.open, "probe", self.windows.list_windows, assert_action_live)
+
+    async def open_optional_companion(self, port: int):
+        # This explicit UI request must work while focus.wait is pending.
+        # It opens a helper window; native focus input still requires the
+        # user's button click and the original foreground identity checks.
+        self._assert_available()
+        self.safety.assert_not_stopped()
+        return await self._run_sync(self.local_helpers.open, "companion", self.windows.list_windows,
+                                    self.safety.assert_not_stopped, port=port)
+
+    async def run_ocr_diagnostic(self):
+        from .ocr_probe import run_probe
+        return await self._run_sync(run_probe, self.settings, self.perception.ocr)
+
     async def launch_builtin(self, name: str) -> tuple[int, str]:
         return await self._run_action(self.launcher.launch_builtin, name)
 
@@ -339,7 +372,23 @@ class DesktopManager:
 
     async def activate_window(self, hwnd: int) -> None:
         self._assert_available()
-        await self._run_action(self.windows.activate, hwnd)
+        self.safety.assert_not_stopped()
+        target = await self.get_window(hwnd)
+        if target is None:
+            raise DesktopWindowNotFoundError()
+        check_identity(target, target)
+        try:
+            await self._run_action(self.windows.activate, hwnd, expected_pid=target.process_id, expected_title=target.title)
+        except DesktopActionError as exc:
+            if exc.code != "activate_failed":
+                raise
+            await self.focus.wait(target, self.get_window, self.get_active_window)
+        # Never trust an API return code or companion acknowledgment alone.
+        self.safety.assert_not_stopped()
+        active = await self.get_active_window()
+        if not active or (active.handle, active.process_id) != (target.handle, target.process_id):
+            raise DesktopActionError("Foreground verification failed; no further input sent.", code="activate_failed")
+        check_identity(target, active)
 
     async def minimize_window(self, hwnd: int) -> None:
         self._assert_available()
@@ -447,6 +496,54 @@ class DesktopManager:
     # UIA interaction
     # ------------------------------------------------------------------
 
+    async def inspect_semantic_controls(self, window):
+        self._assert_available()
+        from .action_selection import inspect_controls_sync
+        return await self._run_sync(inspect_controls_sync, self.settings, window)
+
+    def visual_action_availability(self):
+        if not self.feature_enabled():
+            return False, "Desktop automation is disabled."
+        return self.visual_actions.availability()
+
+    async def prepare_visual_action(self, window, request):
+        self._assert_available()
+        return await self._run_sync(self.visual_actions.prepare, window, request)
+
+    async def execute_visual_action(self, proposal):
+        self._assert_available()
+        self.safety.assert_not_stopped()
+        self.visual_actions.check_expiry(proposal)
+        self.visual_actions._require_available()
+        current = await self.get_window(proposal.window_handle)
+        if not current or current.is_protected or (current.process_id,current.title)!=(proposal.process_id,proposal.window_title):
+            raise DesktopActionError("The approved visual target window changed. No click sent.",code="visual_target_changed")
+        active = await self.get_active_window()
+        if not active or (active.handle,active.process_id,active.title)!=(proposal.window_handle,proposal.process_id,proposal.window_title):
+            await self.activate_window(proposal.window_handle)
+        return await self._run_action(self.visual_actions.execute, proposal)
+
+    async def prepare_semantic_action(self, window, request):
+        self._assert_available()
+        from .action_selection import prepare_action_sync
+        return await self._run_sync(prepare_action_sync, self.settings, window, request)
+
+    async def execute_semantic_action(self, proposal):
+        self._assert_available()
+        self.safety.assert_not_stopped()
+        from .action_selection import execute_action_sync
+        from datetime import datetime, timezone
+        if proposal.created_at.tzinfo is None or not 0 <= (datetime.now(timezone.utc)-proposal.created_at).total_seconds() <= 300:
+            raise DesktopActionError("The action preview expired. Prepare a fresh action.", code="action_preview_expired")
+        current = await self.get_window(proposal.window_handle)
+        if not current or current.is_protected or (current.process_id,current.title) != (proposal.process_id,proposal.window_title):
+            raise DesktopActionError("The approved window changed. No input sent.", code="action_target_changed")
+        active = await self.get_active_window()
+        if not active or (active.handle,active.process_id,active.title) != (proposal.window_handle,proposal.process_id,proposal.window_title):
+            # The approval UI may have taken focus. Use existing verified handoff.
+            await self.activate_window(proposal.window_handle)
+        return await self._run_action(execute_action_sync, self.settings, proposal)
+
     async def click_control(
         self, hwnd: int, observation_id: str, control_index: int
     ) -> DesktopActionResult:
@@ -492,6 +589,45 @@ class DesktopManager:
         return await self._run_action(fill_blank_notepad_editor_sync, hwnd,
             observation_id=observation_id, index=control_index, text=text,
             settings=self.settings, registry=self.registry)
+
+    def visual_availability(self) -> tuple[bool, str | None]:
+        if not self.feature_enabled():
+            return False, "Desktop automation is disabled."
+        return self.perception.availability()
+
+    async def read_visual_window_text(self, window: WindowInfo, max_chars: int, *, region: str = "auto") -> VisualObservation:
+        self._assert_available()
+        crop = None
+        if region != "window":
+            from .content_region import content_region_sync
+            try:
+                crop = await asyncio.wait_for(self._run_sync(content_region_sync, self.settings, window), timeout=4.0)
+            except (DesktopProtectedWindowError, DesktopForegroundError):
+                raise
+            except Exception:
+                # UIA is optional for visual reading. Capture still independently
+                # revalidates foreground, window identity and every overlay.
+                crop = None
+        if region == "content" and crop is None:
+            raise DesktopActionError("No unique visible document/editor region was identified. Try scanning the window instead.", code="content_region_unavailable")
+        # A transient overlay/window movement may settle. Retry only this read,
+        # never an input. Identity is independently validated each time.
+        try:
+            return await self._run_sync(self.perception.read, window, max_chars, crop)
+        except DesktopActionError as exc:
+            if exc.code != "visual_target_changed":
+                raise
+            await asyncio.sleep(.25)
+            if region != "window":
+                try:
+                    crop = await asyncio.wait_for(self._run_sync(content_region_sync, self.settings, window), timeout=4.0)
+                except (DesktopProtectedWindowError, DesktopForegroundError):
+                    raise
+                except Exception:
+                    crop = None
+                if region == "content" and crop is None:
+                    raise DesktopActionError("Document region changed. Retry when the target is stable.", code="content_region_unavailable")
+            return await self._run_sync(self.perception.read, window, max_chars, crop)
 
     async def read_visible_window_text(self, hwnd: int, max_chars: int):
         self._assert_available()

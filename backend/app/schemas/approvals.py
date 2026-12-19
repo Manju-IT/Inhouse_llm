@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..database.enums import ApprovalStatus, RiskLevel
 
@@ -24,6 +24,12 @@ class ApprovalRead(BaseModel):
     decided_at: datetime | None
     decided_by: str | None
     note: str | None
+    expires_at: datetime | None = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def utc_expiry(cls, value):
+        return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
 
 
 class ApprovalList(BaseModel):

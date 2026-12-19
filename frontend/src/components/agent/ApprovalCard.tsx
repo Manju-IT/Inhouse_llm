@@ -1,3 +1,4 @@
+import { VisualTargetPreview, getVisualProposal } from "./VisualTargetPreview";
 import { AlertTriangle, Check, X } from "lucide-react";
 import { useApproval, useDecideApproval } from "../../api/queries";
 import { Badge, type BadgeTone } from "../primitives/Badge";
@@ -58,7 +59,8 @@ export function ApprovalCard({
     ?? approval?.scope
     ?? toolId;
   const args = payload.arguments;
-  const expiresAt = approval?.payload?.expires_at as string | undefined;
+  const expiresAt = approval?.expires_at;
+  const visual = getVisualProposal(args);
 
   const decideGrant = async () => {
     try {
@@ -109,6 +111,7 @@ export function ApprovalCard({
         <div>{toolId}</div>
         <div className="text-[11px] mt-0.5">scope: {scope}</div>
       </div>
+      {visual && <VisualTargetPreview proposal={visual}/>}
       {args ? (
         <pre className="text-xs bg-surface border border-border rounded p-2 overflow-auto max-h-40 whitespace-pre-wrap break-all">
           {prettyArgs(args)}

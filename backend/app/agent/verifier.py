@@ -35,6 +35,12 @@ def _tool_success_predicate(
     data = observation.data or {}
     tool_id = tool_cls.id
 
+    if tool_id == "desktop.inspect_controls":
+        return bool(data.get("verified") and not data.get("truncated")), str(data.get("message") or "Control listing incomplete.")
+    if tool_id == "desktop.prepare_action":
+        return bool(data.get("proposal_id") and data.get("proposal")), str(data.get("message") or "No action preview.")
+    if tool_id == "desktop.execute_prepared_action":
+        return bool(data.get("verified")), str(data.get("message") or "Action outcome not verified.")
     if tool_id == "desktop.read_window_text":
         return bool(data.get("verified") and data.get("text")), str(data.get("message") or "No accessible text verified.")
     if tool_id in {"desktop.switch_named_window", "desktop.open_named_window"}:
@@ -48,6 +54,32 @@ def _tool_success_predicate(
         path = data.get("path") or "the file"
         return True, f"Opened {path}."
 
+    if tool_id in {"browser.visit_and_observe", "browser.observe", "browser.read_text"}:
+        obs = data.get("observation") or data
+        if not obs.get("observation_id") or not obs.get("url"):
+            return False, "Page was not captured."
+        if data.get("search_field_found") is False:
+            return False, "Page captured, but no visible search field was identified."
+        if obs.get("truncated_text") or obs.get("truncated"):
+            if tool_id == "browser.visit_and_observe" and not data.get("read_full"):
+                return bool(observation.evidence), "Navigation verified; page preview is truncated."
+            return False, "Page captured; full visible text exceeds the capture limit."
+        return bool(observation.evidence), f"Observed {obs.get('title') or obs.get('url')}."
+    if tool_id == "integrations.discover_attachments":
+        return bool(observation.evidence and data.get("complete")), str(data.get("reason") or "Attachment metadata inspected.")
+    if tool_id == "search.federated":
+        complete = bool(data.get("searched")) and not (data.get("failed") or data.get("skipped")) and not any(
+            g.get("data", {}).get("coverage_complete") is False for g in data.get("groups", [])
+        )
+        return bool(observation.evidence) and complete, "Selected searches returned results." if complete else "Some selected sources were skipped, failed, or had incomplete coverage."
+    if tool_id == "browser.list_tabs":
+        return bool(observation.evidence), f"Listed {data.get('total', 0)} dedicated browser tab(s)."
+    if tool_id in {"integrations.gmail_search", "integrations.outlook_search"}:
+        return bool(observation.evidence), f"Mailbox returned {data.get('total', 0)} result(s)."
+    if tool_id in {"integrations.gmail_read_message", "integrations.outlook_read_message"}:
+        return bool(observation.evidence and not data.get("body_truncated")), "Message retrieved." if not data.get("body_truncated") else "Message body truncated."
+    if tool_id in {"integrations.gmail_retrieve_attachment", "integrations.outlook_retrieve_attachment"}:
+        return bool(data.get("local_path") and observation.evidence), "Attachment retrieved locally."
     if tool_id == "browser.open_url":
         if not data.get("opened"):
             return False, "The browser did not confirm the URL was launched."

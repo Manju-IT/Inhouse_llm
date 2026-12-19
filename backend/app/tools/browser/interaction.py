@@ -50,8 +50,9 @@ class BrowserClickTool(Tool):
         "stale (re-observe first)."
     )
     category = "browser"
-    risk = RiskLevel.READ_ONLY
-    side_effects = SideEffectKind.READ
+    risk = RiskLevel.EXTERNAL_WRITE
+    side_effects = SideEffectKind.EXTERNAL_WRITE
+    retry_safe = False
     timeout_seconds = 30.0
     input_schema = _ClickInput  # type: ignore[assignment]
     output_schema = ActionResult  # type: ignore[assignment]
@@ -96,8 +97,9 @@ class BrowserFillTool(Tool):
         "Use browser.type_text if the input requires keyboard events."
     )
     category = "browser"
-    risk = RiskLevel.READ_ONLY
-    side_effects = SideEffectKind.READ
+    risk = RiskLevel.EXTERNAL_WRITE
+    side_effects = SideEffectKind.EXTERNAL_WRITE
+    retry_safe = False
     timeout_seconds = 30.0
     input_schema = _FillInput  # type: ignore[assignment]
     output_schema = ActionResult  # type: ignore[assignment]
@@ -145,8 +147,9 @@ class BrowserTypeTool(Tool):
         "to update state. Slower than browser.fill."
     )
     category = "browser"
-    risk = RiskLevel.READ_ONLY
-    side_effects = SideEffectKind.READ
+    risk = RiskLevel.EXTERNAL_WRITE
+    side_effects = SideEffectKind.EXTERNAL_WRITE
+    retry_safe = False
     timeout_seconds = 45.0
     input_schema = _TypeInput  # type: ignore[assignment]
     output_schema = ActionResult  # type: ignore[assignment]
@@ -193,8 +196,9 @@ class BrowserSelectTool(Tool):
         "to label if the value is not present)."
     )
     category = "browser"
-    risk = RiskLevel.READ_ONLY
-    side_effects = SideEffectKind.READ
+    risk = RiskLevel.EXTERNAL_WRITE
+    side_effects = SideEffectKind.EXTERNAL_WRITE
+    retry_safe = False
     timeout_seconds = 30.0
     input_schema = _SelectInput  # type: ignore[assignment]
     output_schema = ActionResult  # type: ignore[assignment]
@@ -240,8 +244,9 @@ class BrowserPressKeyTool(Tool):
         "after typing into an input."
     )
     category = "browser"
-    risk = RiskLevel.READ_ONLY
-    side_effects = SideEffectKind.READ
+    risk = RiskLevel.EXTERNAL_WRITE
+    side_effects = SideEffectKind.EXTERNAL_WRITE
+    retry_safe = False
     timeout_seconds = 15.0
     input_schema = _PressKeyInput  # type: ignore[assignment]
     output_schema = ActionResult  # type: ignore[assignment]

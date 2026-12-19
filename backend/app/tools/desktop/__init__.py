@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from ..registry import ToolRegistry
 from .compound import CompoundDesktopTool
+from .semantic import PrepareActionTool, ExecutePreparedActionTool, InspectControlsTool
 from .discovery import ListInstalledAppsTool, ListRunningAppsTool
 from .fallback import MouseClickTool, TypeTextTool
 from .interaction import (
@@ -49,6 +50,9 @@ from .windows import (
 
 _DESKTOP_TOOLS = (
     CompoundDesktopTool,
+    InspectControlsTool,
+    PrepareActionTool,
+    ExecutePreparedActionTool,
     SwitchNamedWindowTool,
     OpenNamedWindowTool,
     ReadWindowTextTool,
@@ -95,6 +99,9 @@ def register_desktop_tools(registry: ToolRegistry) -> int:
 
 __all__ = [
     "register_desktop_tools",
+    "InspectControlsTool",
+    "PrepareActionTool",
+    "ExecutePreparedActionTool",
     "SwitchNamedWindowTool",
     "OpenNamedWindowTool",
     "ReadWindowTextTool",

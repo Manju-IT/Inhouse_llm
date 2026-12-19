@@ -76,6 +76,7 @@ def _page(title: str, body_html: str) -> HTMLResponse:
   </div>
 </body>
 </html>""",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
 
 

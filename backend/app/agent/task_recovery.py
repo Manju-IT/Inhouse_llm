@@ -68,3 +68,53 @@ async def recover_orphaned_tasks(factory):
             "The previous backend stopped before this task finished. Review any partial actions and submit a new task.",
             interrupted=True)
     return len(ids)
+
+
+async def expire_waiting_approvals(factory, *, bus=None):
+    """Terminate stale approval waits without requeueing or running input.
+
+    Read candidates first so idle polling acquires no writer reservation.
+    Recheck latest approval and parent status under SQLite's writer lock:
+    a concurrently granted decision that requeued its parent wins.
+    """
+    from datetime import datetime, timezone
+    from sqlalchemy import update
+    from ..database.enums import ApprovalStatus
+    from ..database.models import Approval
+    now=datetime.now(timezone.utc)
+    async with factory() as session:
+        ids=list((await session.scalars(select(Approval.task_id).join(Task,Task.id==Approval.task_id).where(
+            Task.status==TaskStatus.WAITING_FOR_APPROVAL.value,
+            Approval.status.in_([ApprovalStatus.PENDING.value,ApprovalStatus.EXPIRED.value]),
+            Approval.expires_at.is_not(None),Approval.expires_at<=now
+        ).distinct().limit(100))).all())
+    if not ids:
+        return 0
+    published=[]
+    async with factory() as session:
+        await session.execute(text("BEGIN IMMEDIATE"))
+        for tid in ids:
+            task=await session.get(Task,tid)
+            if task is None or task.status!=TaskStatus.WAITING_FOR_APPROVAL.value:
+                continue
+            approval=(await session.scalars(select(Approval).where(Approval.task_id==tid).order_by(Approval.id.desc()).limit(1))).first()
+            if approval is None or approval.status not in {ApprovalStatus.PENDING.value,ApprovalStatus.EXPIRED.value} or approval.expires_at is None:
+                continue
+            expiry=approval.expires_at if approval.expires_at.tzinfo else approval.expires_at.replace(tzinfo=timezone.utc)
+            if expiry>now:
+                continue
+            approval.status=ApprovalStatus.EXPIRED.value
+            approval.decided_at=now;approval.decided_by="system";approval.note="Expired automatically."
+            summary="Approval expired. The pending action was not executed. Submit a fresh task if still needed."
+            await TaskRepository(session).transition(task,TaskStatus.INTERRUPTED,result_summary=summary)
+            await session.execute(update(ExecutionStep).where(ExecutionStep.task_id==tid,ExecutionStep.status==StepStatus.PENDING.value).values(status=StepStatus.SKIPPED.value,error=summary))
+            repo=TaskEventRepository(session)
+            for kind,payload in [(TaskEventKind.APPROVAL_DECIDED,{"approval_id":approval.id,"status":"expired","requeued":False}),
+                                 (TaskEventKind.TASK_FAILED,{"status":"interrupted","summary":summary})]:
+                event=await repo.append(task_id=tid,kind=kind.value,payload=payload)
+                published.append((tid,{"seq":event.seq,"kind":event.kind,"payload":event.payload,"created_at":event.created_at.isoformat()}))
+        await session.commit()
+    if bus:
+        for tid,event in published:
+            bus.publish(tid,event)
+    return len(published)//2

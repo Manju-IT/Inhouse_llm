@@ -8,6 +8,17 @@ export interface HealthResponse {
   agent_build?: string;
   desktop_enabled?: boolean;
   desktop_manager_initialized?: boolean;
+  desktop_ocr_enabled?: boolean;
+  desktop_ocr_auto_fallback?: boolean;
+  desktop_ocr_available?: boolean;
+  desktop_ocr_reason?: string | null;
+  desktop_ocr_language?: string;
+  desktop_visual_actions_enabled?: boolean;
+  desktop_visual_actions_available?: boolean;
+  desktop_visual_actions_reason?: string | null;
+  desktop_helpers_available?: boolean;
+  desktop_helpers_reason?: string | null;
+  desktop_scripts_required?: boolean;
   environment: string;
   started_at: string;
   uptime_seconds: number;
@@ -405,6 +416,7 @@ export interface Approval {
   payload: Record<string, unknown>;
   status: ApprovalStatus;
   requested_at: string;
+  expires_at?: string | null;
   decided_at: string | null;
   decided_by: string | null;
   note: string | null;
@@ -1015,3 +1027,18 @@ export interface FillRequest extends ClickRequest { value: string; }
 export interface SelectRequest extends ClickRequest { value: string; }
 export interface PressKeyRequest { tab_id: string; key: string; }
 export interface ScrollRequest { tab_id: string; direction?: string; amount_px?: number; }
+
+export interface DesktopHelperResult {
+  title: string;
+  launched: boolean;
+  handle: number;
+  message: string;
+}
+export interface DesktopOcrDiagnostic {
+  passed: boolean;
+  message: string;
+  text: string;
+  regions: number;
+  average_confidence: number | null;
+  language: string;
+}

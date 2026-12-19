@@ -207,7 +207,7 @@ def test_actual_api_worker_and_sse(tmp_path, monkeypatch, desktop):
     try:
         with TestClient(create_app()) as client:
             health = client.get("/api/v1/health").json()
-            assert health["agent_build"] == "phase7I-20261216"
+            assert health["agent_build"] == "phase8D-manual-20261218"
             assert health["desktop_manager_initialized"]
             token = client.get("/api/v1/session").json()["token"]
             tools = client.get("/api/v1/agent/tools/desktop.compound_action")

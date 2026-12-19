@@ -69,6 +69,7 @@ from .contracts import (
     ConnectionInstructions,
     ItemDetail,
     SearchHit,
+    SearchHitList,
     SearchQuery,
     TokenBundle,
 )
@@ -447,6 +448,12 @@ class OutlookProvider(IntegrationProvider):
         tokens = await oauth.exchange_code(
             code=code, code_verifier=verifier, redirect_uri=redirect_uri
         )
+        if not ({scope.rsplit("/",1)[-1].lower() for scope in tokens.scopes} & {"mail.read", "mail.readwrite"}):
+            raise IntegrationAuthError(
+                "Mail-reading permission was not granted. Reconnect and grant Microsoft Graph Mail.Read access. "
+                "Check the registered application's allowed scopes."
+            )
+
         info = await self._fetch_me(tokens.access_token)
         account_key = info.get("id") or info.get("userPrincipalName") or info.get("mail")
         if not account_key:
@@ -580,12 +587,7 @@ class OutlookProvider(IntegrationProvider):
         query: SearchQuery,
     ) -> list[SearchHit]:
         if account.auth_kind == IntegrationAuthKind.API.value:
-            try:
-                return await self._search_api(account, query)
-            except IntegrationAuthError:
-                if not self._browser_available():
-                    raise
-                return await self._search_browser(account, query)
+            return await self._search_api(account, query)
         if account.auth_kind == IntegrationAuthKind.BROWSER.value:
             return await self._search_browser(account, query)
         raise IntegrationError(
@@ -701,7 +703,7 @@ class OutlookProvider(IntegrationProvider):
 
             if response.status_code == 400 and used_both:
                 # Graph rejected the $search + $filter combination.
-                # Retry with $search only — the caller may narrow later.
+                # Retry search, then enforce the original filters locally.
                 logger.info(
                     "integration.outlook.combined_query_rejected",
                     extra={"detail": response.text[:200]},
@@ -731,12 +733,17 @@ class OutlookProvider(IntegrationProvider):
             item_id = message.get("id")
             if not item_id:
                 continue
-            hits.append(
-                _graph_message_to_hit(
-                    message, account_key=account.account_key
-                )
-            )
-        return hits
+            hit = _graph_message_to_hit(message, account_key=account.account_key)
+            if query.has_attachments is not None and hit.has_attachments != query.has_attachments:
+                continue
+            if query.after is not None and (hit.received_at is None or hit.received_at < self._ensure_utc(query.after)):
+                continue
+            if query.before is not None and (hit.received_at is None or hit.received_at >= self._ensure_utc(query.before)):
+                continue
+            hits.append(hit)
+        # A continuation URL is kept as internal coverage metadata, not used
+        # as a navigation target by the agent.
+        return SearchHitList(hits, next_page_token=data.get("@odata.nextLink"))
 
     async def _search_browser(
         self,
@@ -826,12 +833,7 @@ class OutlookProvider(IntegrationProvider):
     ) -> ItemDetail:
         if account.auth_kind == IntegrationAuthKind.BROWSER.value:
             return await self._fetch_browser(account, item_id)
-        try:
-            return await self._fetch_api(account, item_id)
-        except IntegrationAuthError:
-            if not self._browser_available():
-                raise
-            return await self._fetch_browser(account, item_id)
+        return await self._fetch_api(account, item_id)
 
     async def _fetch_api(
         self, account: IntegrationAccount, item_id: str

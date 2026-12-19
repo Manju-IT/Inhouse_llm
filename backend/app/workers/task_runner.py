@@ -40,10 +40,12 @@ class TaskRunner:
         session_factory: async_sessionmaker[AsyncSession],
         poll_interval_seconds: float,
         batch_size: int = 1,
+        event_bus=None,
     ) -> None:
         self.session_factory = session_factory
         self.poll_interval_seconds = max(0.1, float(poll_interval_seconds))
         self.batch_size = max(1, int(batch_size))
+        self.event_bus = event_bus
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._processor: TaskProcessor | None = None
@@ -110,6 +112,9 @@ class TaskRunner:
                 except Exception:
                     logger.exception("task_runner.deferred_recovery_failed task_id=%s", task_id)
                     return 0
+        # Expired confirmations must not leave the UI waiting forever.
+        from ..agent.task_recovery import expire_waiting_approvals
+        await expire_waiting_approvals(self.session_factory, bus=self.event_bus)
         async with self.session_factory() as session:
             repo = TaskRepository(session)
             tasks = await repo.list_pickable(limit=self.batch_size)

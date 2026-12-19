@@ -22,6 +22,8 @@ async def check_browser_available(context: ToolContext) -> tuple[bool, str | Non
     mgr = context.services.browser_manager
     if mgr is None:
         return False, "Browser manager is not initialized."
+    if mgr.is_running():
+        return True, None
     return await mgr.is_available()
 
 

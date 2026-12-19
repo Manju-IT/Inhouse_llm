@@ -34,6 +34,10 @@ from .events import AgentEventWriter, EventBus
 from .executor import AgentExecutor
 from .planner import Planner, PlanValidationError
 from .intent_router import filename_plan, desktop_plan
+from .browser_route import browser_plan
+from .email_route import email_plan
+from .composed_route import composed_plan
+from .federated_route import federated_plan
 from .recovery import ResumeAction, decide_resume
 from .service import AgentPersistenceService
 
@@ -54,7 +58,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TEMPERATURE = 0.3
 _DEFAULT_CONTEXT = 4096
 _DEFAULT_OUTPUT = 384
-_DIAGNOSTIC_BUILD = "phase7I-20261216"
+_DIAGNOSTIC_BUILD = "phase12-composed-mail-20261218"
 
 
 class AgentOrchestrator:
@@ -240,7 +244,7 @@ class AgentOrchestrator:
                 )
                 return
 
-            direct = filename_plan(task.instruction) or desktop_plan(task.instruction)
+            direct = composed_plan(task.instruction) or federated_plan(task.instruction) or browser_plan(task.instruction) or email_plan(task.instruction) or filename_plan(task.instruction) or desktop_plan(task.instruction)
             if direct is not None:
                 ids = [step.tool_id for step in direct.steps if step.tool_id]
                 missing = [tool_id for tool_id in ids if self.registry.get(tool_id) is None]
